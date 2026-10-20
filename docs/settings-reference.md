@@ -22,6 +22,7 @@ All flags recognized by `parseArgs()` in `packages/cli/src/cli.ts`.
 | `--model` | `-m` | string | none (prompts interactively) | Model to use. Accepts `provider@model` syntax, legacy `prefix/model`, or bare model name for auto-detection |
 | `--default-provider` | | string | none | Default provider for auto-routing (v7.0.0+). Overrides env var and config file. Valid: built-in provider names or custom endpoint names |
 | `--config` | | path | none | Use this file as the run's ONLY config, replacing both the global and project config. Consumed before `parseArgs()` — see [Config File Override](#44-config-file-override---config) |
+| `--accept-served-model` | | boolean | false | Allow a reasoning-off that the connection serves with a DIFFERENT model (catalog `served_model_changes`; e.g. Kimi Code `k3`: thinking off is served by K2.8 Preview). Without it reasoning stays on and the log says why. Env: `CLAUDISH_ACCEPT_SERVED_MODEL=1` (v10.5.0+) |
 | `--model-opus` | | string | none | Model for Opus role (planning, complex tasks) |
 | `--model-sonnet` | | string | none | Model for Sonnet role (default coding) |
 | `--model-haiku` | | string | none | Model for Haiku role (fast tasks, background) |
@@ -206,8 +207,9 @@ Claudish automatically loads `.env` from the current working directory at startu
 | `SAKANA_CODING_API_KEY` | Sakana Fugu Subscription (`sc@`) | `SAKANA_API_KEY` | https://console.sakana.ai/get-started |
 | `QWEN_TOKEN_PLAN_API_KEY` | Alibaba Token Plan (`qtoken@`) — Model Studio subscription, metered in Credits | _(none by design — see the note below)_ | https://docs.qwencloud.com/token-plan/overview |
 | `QWEN_CODING_PLAN_API_KEY` | Alibaba Coding Plan (`qcode@`) — Model Studio subscription, metered in requests | _(none by design — see the note below)_ | https://www.alibabacloud.com/help/en/model-studio/coding-plan |
+| `META_API_KEY` | Meta Model API, metered (`meta@`). Never signs the `muse@` subscription, which uses `claudish login muse` or the Muse Code CLI's Keychain login | | https://dev.meta.ai |
 | `DASHSCOPE_API_KEY` | Alibaba PAYG (`qpay@`) — Model Studio pay-as-you-go, billed per token | _(none by design — see the note below)_ | https://www.alibabacloud.com/help/en/model-studio/get-api-key |
-| `OLLAMA_API_KEY` | OllamaCloud hosted API (`oc@`, `llama@`, `lc@`, `meta@`) | | https://ollama.com/account |
+| `OLLAMA_API_KEY` | OllamaCloud hosted API (`oc@`, `llama@`, `lc@`) | | https://ollama.com/account |
 | `OPENCODE_API_KEY` | OpenCode Zen (`zen@`) — **required** | | https://opencode.ai/ |
 | `OPENCODE_GO_API_KEY` | OpenCode Zen Go plan (`zgo@`, `zengo@`) — **required** | | https://opencode.ai/ |
 | `XAI_API_KEY` | xAI / Grok (direct API, detected in model selector) | | https://x.ai/ |
@@ -267,6 +269,7 @@ If none of them answers, the error says so and names both remedies (`VERTEX_PROJ
 | `QWEN_TOKEN_PLAN_BASE_URL` | Alibaba Token Plan endpoint | `https://token-plan.ap-southeast-1.maas.aliyuncs.com` |
 | `QWEN_CODING_PLAN_BASE_URL` | Alibaba Coding Plan endpoint | `https://coding-intl.dashscope.aliyuncs.com` |
 | `DASHSCOPE_BASE_URL` | Alibaba PAYG endpoint; repoint here for a mainland-China account | `https://dashscope-intl.aliyuncs.com` |
+| `META_BASE_URL` | Meta Model API (`meta@`) | `https://api.meta.ai` |
 | `OLLAMACLOUD_BASE_URL` | OllamaCloud hosted API | `https://ollama.com` |
 | `OPENCODE_BASE_URL` | OpenCode Zen API (base; `/v1/chat/completions` appended) | `https://opencode.ai/zen` |
 | `LITELLM_BASE_URL` | LiteLLM proxy server URL (**required** to enable LiteLLM routing) | none |
@@ -374,6 +377,9 @@ Same schema as `~/.claudish/config.json`. Placed in the project root directory (
 | `all-models.json` | Cached full model catalog from OpenRouter | Every 2 days, or on `--models-refresh` |
 | `litellm-models-{hash}.json` | Cached LiteLLM model list per server (hash = SHA-256 of `LITELLM_BASE_URL`) | On each LiteLLM model fetch |
 | `kimi-oauth.json` | Kimi OAuth credentials (access + refresh tokens) | On `claudish --kimi-login` |
+| `meta-muse-oauth.json` | claudish's own Muse Code login (0600) | On `claudish login muse`; deleted by `claudish logout muse` |
+| `meta-muse-borrowed.json` | claudish's copy of the Muse Code CLI's login, so `team` slots and MCP sessions can sign without a Keychain dialog (0600) | After an interactive launch reads the Keychain and Meta confirms the subscription; deleted by `claudish logout muse` |
+| `muse-keychain-read.lock` | Held while one process waits on the Muse Keychain dialog, so other processes wait instead of opening a second one | Removed when the read ends |
 | `logs/` | Debug log files (created when `--debug-claudish` is used) | Per session |
 
 ### 4.4 Config File Override (`--config`)
@@ -391,7 +397,7 @@ CLAUDISH_CONFIG=/abs/qa-config.json claudish --model glm@glm-4.6 "task"
 |---|---|
 | Precedence | The `--config` flag wins over `CLAUDISH_CONFIG`; a dangling `--config` (or one followed by another flag) is a usage error, not a silent fallback |
 | Flag visibility | Consumed and stripped before `parseArgs()`, so the child `claude` process never sees it |
-| Child processes | Re-exported as an absolute `CLAUDISH_CONFIG`, so `claudish` children spawned by team and channel modes inherit the same override |
+| Child processes | Re-exported as an absolute `CLAUDISH_CONFIG`, so `claudish` children spawned by team and MCP sessions inherit the same override |
 | Writes | `claudish config` saves target the override file — the machine config is never mutated with override-derived data |
 | Env vars | Still resolve first: a shell env var or `.env` entry beats the override file's `apiKeys` |
 | Scope | Config only. OAuth credential files (`kimi-oauth.json`, `gemini-oauth.json`, …) stay machine-level |
@@ -426,6 +432,21 @@ ll@my-model                      # LiteLLM proxy with auto catalog resolution
 
 Provider part is **case-insensitive**. Shortcuts are resolved to canonical provider names.
 
+**Request mode and speed markers (v10.5.0+).** A model spec may end in `+pro` and/or
+`#<speed>` (`fast`, `priority`, `flex`, `ultrafast`, `standard`):
+
+```
+cx@gpt-6-sol+pro          # reasoning mode pro
+oai@gpt-6-sol#fast        # fast speed tier (sent as the connection's native value, e.g. service_tier=priority)
+oai@gpt-6-sol+pro#flex    # both, in either order
+```
+
+A marker is only a REQUEST. Each catalog connection publishes which modes and speeds it offers
+(`claudish --probe <model>` prints them); a value the connection does not offer is refused with
+the list it does offer, never silently dropped or guessed. A faster tier can bill at a higher
+rate. The markers need a catalog connection (or a custom endpoint); they are refused elsewhere.
+`-pro`/`-fast` are NOT markers: `gpt-6-sol-pro` and `kimi-k3-fast` are separate models.
+
 ### 5.2 Provider Shortcuts
 
 #### Remote Providers
@@ -447,7 +468,9 @@ Provider part is **case-insensitive**. Shortcuts are resolved to canonical provi
 | `qtoken` | `qwen-token-plan` | Alibaba Token Plan — Model Studio subscription, Credits (`QWEN_TOKEN_PLAN_API_KEY`) |
 | `qcode` | `qwen-coding` | Alibaba Coding Plan — Model Studio subscription, requests (`QWEN_CODING_PLAN_API_KEY`) |
 | `qpay` | `qwen-payg` | Alibaba PAYG — Model Studio pay-as-you-go, per token (`DASHSCOPE_API_KEY`) |
-| `oc`, `llama`, `lc`, `meta` | `ollamacloud` | OllamaCloud hosted API (`OLLAMA_API_KEY`) |
+| `oc`, `llama`, `lc` | `ollamacloud` | OllamaCloud hosted API (`OLLAMA_API_KEY`). `meta` is no longer an OllamaCloud shortcut |
+| `meta` | `meta` | Meta Model API, metered (`META_API_KEY`) |
+| `muse` | `meta-muse-code` | Muse Code subscription (`claudish login muse`, or the Muse Code CLI's Keychain login); see [Muse Code](usage/muse-code.md) |
 | `zen` | `opencode-zen` | OpenCode Zen (`OPENCODE_API_KEY` required) |
 | `zengo`, `zgo` | `opencode-zen-go` | OpenCode Zen Go subscription plan (`OPENCODE_GO_API_KEY` required) |
 | `v`, `vertex` | `vertex` | Vertex AI — Application Default Credentials (`VERTEX_PROJECT` optional) |
@@ -670,6 +693,7 @@ For OpenAI- or Anthropic-compatible servers:
 | `authScheme` | `"bearer"`, `"x-api-key"` or `"none"` | no | Auth header scheme (default: `bearer`) |
 | `modelPrefix` | string | no | Prepended to model name before sending to API |
 | `models` | string[] | no | Restrict to listed models; omit to allow any |
+| `wire` | object | no | How requests are built — see **Declaring the wire** below |
 
 Usage: `claudish --model my-vllm@llama3.1-70b "task"`
 
@@ -730,6 +754,38 @@ Full control over transport, auth, headers, and stream format:
 | `streamFormat` | string | no | Stream parser override (e.g., `"openai-sse"`, `"anthropic-sse"`) |
 | `modelPrefix` | string | no | Prepended to model name |
 | `models` | string[] | no | Restrict to listed models |
+| `wire` | object | no | How requests are built — see **Declaring the wire** below |
+
+### Declaring the wire (v10.5.0+)
+
+claudish never chooses a request's output-limit field or reasoning parameters from the model
+name. A catalog provider gets them from the cloud models catalog; a custom endpoint gets them
+from its `wire` block, or from these documented defaults:
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `api` | the transport's API | `"chat-completions"`, `"responses"` (openai transport only) or `"anthropic-messages"` |
+| `tokenParam` | `max_tokens` (`max_output_tokens` on Responses) | The output-limit field; `"none"` sends no limit |
+| `reasoning` | nothing sent | `effort: { path, values?, default? }`, `enable: [{path, value}]`, `disable: [{path, value}]` |
+
+Paths are RFC 6901 pointers into the request body. `effort.values` maps claudish's effort
+names (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) to the endpoint's own values;
+when omitted, the names are sent as they are. A requested effort the endpoint does not list is
+clamped to the nearest one it does. Example for a vLLM server running a Qwen thinking model:
+
+```json
+"wire": {
+  "tokenParam": "max_tokens",
+  "reasoning": {
+    "enable":  [{ "path": "/chat_template_kwargs/enable_thinking", "value": true }],
+    "disable": [{ "path": "/chat_template_kwargs/enable_thinking", "value": false }]
+  }
+}
+```
+
+Before v10.5.0 claudish picked these from the model name (a Qwen name got `enable_thinking`,
+a `gpt-5` name got `max_completion_tokens`); such an endpoint now needs the block above, or
+`--model-params`, to keep that behaviour.
 
 ### Environment variable expansion
 
@@ -840,12 +896,13 @@ For local Qwen models, setting `CLAUDISH_QWEN_NO_THINK=1` prepends `/no_think` t
 |------|---------|---------------------|
 | `~/.claudish/config.json` | Global settings, profiles, telemetry, routing | Profile/telemetry commands |
 | `~/.claudish/all-models.json` | Full OpenRouter model catalog | Every 2 days; or `--models-refresh` |
+| `~/.claudish/recommended-models-cache-v2.json` | Recommended list projection (`--models-top`, MCP `list_models`) | After 24 h; or `--models-refresh` |
 | `~/.claudish/litellm-models-{hash}.json` | LiteLLM model list (one file per unique `LITELLM_BASE_URL`) | On each LiteLLM model list fetch |
 | `~/.claudish/kimi-oauth.json` | Kimi OAuth access + refresh tokens | `claudish --kimi-login` |
 | `.claudish.json` | Local/project config | Profile commands with `--local` |
 | `.env` | Environment variables (auto-loaded at startup) | Manual |
 
-Cache files can be force-refreshed with `claudish --models --models-refresh` or `claudish --models-top --models-refresh`. The `--models-refresh` flag deletes `all-models.json`, `pricing-cache.json`, and all `litellm-models-*.json` files before fetching fresh data.
+Cache files can be force-refreshed with `claudish --models --models-refresh` or `claudish --models-top --models-refresh`. The `--models-refresh` flag deletes `all-models.json`, `pricing-cache.json`, `recommended-models-cache-v2.json`, and all `litellm-models-*.json` files before fetching fresh data.
 
 ---
 

@@ -32,6 +32,8 @@ import {
   resolveTargetForCatalog,
   warmCatalog,
 } from "./providers/catalog-client.js";
+import { type ResolvedConnection, resolveConnection } from "./providers/connection-resolver.js";
+import { declaredConnection, declaredWire } from "./providers/declared-wire.js";
 import { getEndpointUnavailableReason } from "./providers/endpoint-diagnostics.js";
 import {
   ensureEndpointsRegistered,
@@ -39,7 +41,7 @@ import {
 } from "./providers/endpoint-registration.js";
 import { parseModelSpec } from "./providers/model-parser.js";
 import { proxyRouteDecision } from "./providers/native-route.js";
-import { describeMissingCredential } from "./providers/provider-definitions.js";
+import { describeMissingCredential, getProviderByName } from "./providers/provider-definitions.js";
 import { createHandlerForProvider } from "./providers/provider-profiles.js";
 import {
   createUrlProvider,
@@ -59,7 +61,15 @@ import {
 import { LocalTransport } from "./providers/transport/local.js";
 import { OpenRouterProviderTransport } from "./providers/transport/openrouter.js";
 import { PoeProvider } from "./providers/transport/poe.js";
+import { discoverProviderProbeModel } from "./providers/transport/provider-model-discovery.js";
 import type { ProviderTransport } from "./providers/transport/types.js";
+import { RefusingHandler } from "./providers/wire-handler.js";
+import {
+  WireMarkerError,
+  WireMarkerHandler,
+  type WireMarkers,
+  splitWireMarkers,
+} from "./providers/wire-markers.js";
 import { closeAllEpisodes } from "./recovery/coordinator.js";
 import { warmPricingCache } from "./services/pricing-cache.js";
 import type { ProxyServer } from "./types.js";
@@ -118,7 +128,7 @@ export interface ProxyServerOptions {
   servedSlotIds?: string[];
   /**
    * An ordered, already-credential-filtered candidate list pinned by a PARENT
-   * claudish process (`team` / channel `create_session`), parsed from a `--model`
+   * claudish process (`team` / `create_session`), parsed from a `--model`
    * chain value. Element 0 is also the `model` argument, so a chain is opt-in and
    * additive: absent it, routing behaves exactly as before.
    *
@@ -379,6 +389,33 @@ export async function createProxyServer(
   const remoteProviderHandlers = new Map<string, ModelHandler>(); // Map from Target Model ID -> Gemini/OpenAI Handler
   const poeHandlers = new Map<string, ModelHandler>(); // Map from Target Model ID -> Poe Handler
 
+  // The catalog connection behind a gateway handler built here rather than by
+  // a profile (OpenRouter, the legacy `poe:` prefix). Both speak Chat
+  // Completions only, so a known wire on another API — or an unsupported one —
+  // is refused rather than sent a chat body; an unknown wire keeps the
+  // gateway's own handler.
+  const chatWireConnection = (
+    provider: string,
+    modelId: string
+  ): { connection?: ResolvedConnection; refusal?: string } => {
+    const resolution = resolveConnection(provider, modelId);
+    if (!resolution.ok) return {};
+    const { connection } = resolution;
+    const where = `${connection.route.routeId}/${connection.route.routeProfileId} · ${connection.externalModelId}`;
+    if (connection.wire.status === "unsupported") {
+      return {
+        refusal: `${where} speaks ${connection.wire.protocol}, which claudish does not implement`,
+      };
+    }
+    if (connection.wire.status !== "known") return {};
+    if (connection.wire.api !== "chat-completions") {
+      return {
+        refusal: `${where} is published on ${connection.wire.api}, which this gateway handler does not speak`,
+      };
+    }
+    return { connection };
+  };
+
   // Helper to get or create OpenRouter handler for a target model
   const getOpenRouterHandler = (
     targetModel: string,
@@ -392,11 +429,27 @@ export async function createProxyServer(
     const modelId = targetModel.includes("@") ? parsed.model : targetModel;
 
     if (!openRouterHandlers.has(modelId)) {
+      const wired = chatWireConnection("openrouter", modelId);
+      if (wired.refusal) {
+        openRouterHandlers.set(modelId, new RefusingHandler(wired.refusal));
+        return openRouterHandlers.get(modelId)!;
+      }
       // The OpenRouter key is resolved through the credential authority inside
       // the transport's getHeaders() (single source of truth) — the legacy
       // openrouterApiKey param is no longer the signing source.
       const orProvider = new OpenRouterProviderTransport("", modelId);
-      const orAdapter = new OpenRouterAPIFormat(modelId);
+      // A model the catalog does not publish on OpenRouter still gets a wire:
+      // the documented default (chat, max_tokens, no reasoning field), never
+      // the name-picked dialect.
+      const connection =
+        wired.connection ??
+        declaredConnection(
+          "openrouter",
+          modelId,
+          "https://openrouter.ai/api/v1",
+          declaredWire("chat-completions", undefined)
+        );
+      const orAdapter = new OpenRouterAPIFormat(modelId, { vendor: connection.vendor ?? "" });
       openRouterHandlers.set(
         modelId,
         new ComposedHandler(orProvider, modelId, modelId, port, {
@@ -404,6 +457,7 @@ export async function createProxyServer(
           isInteractive: options.isInteractive,
           invocationMode,
           ...requestShapingOpts,
+          connection,
         })
       );
     }
@@ -423,6 +477,19 @@ export async function createProxyServer(
     // Strip "poe:" prefix to get the actual model name for the API
     const modelId = targetModel.replace(/^poe:/, "");
     if (!poeHandlers.has(modelId)) {
+      const wired = chatWireConnection("poe", modelId);
+      if (wired.refusal) {
+        poeHandlers.set(modelId, new RefusingHandler(wired.refusal));
+        return poeHandlers.get(modelId)!;
+      }
+      const connection =
+        wired.connection ??
+        declaredConnection(
+          "poe",
+          modelId,
+          "https://api.poe.com/v1",
+          declaredWire("chat-completions", undefined)
+        );
       // The transport resolves its key through the authority in getHeaders().
       const poeTransport = new PoeProvider();
       poeHandlers.set(
@@ -431,6 +498,7 @@ export async function createProxyServer(
           isInteractive: options.isInteractive,
           invocationMode,
           ...requestShapingOpts,
+          connection,
         })
       );
     }
@@ -686,7 +754,23 @@ export async function createProxyServer(
     return "auto-route";
   };
 
+  // `+mode` / `#speed` markers ride on the model spec (`oai@gpt-6-sol+pro#fast`).
+  // They are split off the resolved target once, here: everything below sees
+  // the model alone, and the markers travel with the REQUEST
+  // (`wireMarkerContext`), never with a cached handler or in a body.
   const getHandlerForRequest = async (requestedModel: string): Promise<ModelHandler> => {
+    const out: { markers?: WireMarkers; refusal?: string } = {};
+    const handler = await resolveHandlerForRequest(requestedModel, out);
+    if (out.refusal) return new RefusingHandler(out.refusal);
+    return out.markers && (out.markers.mode || out.markers.speed)
+      ? new WireMarkerHandler(handler, out.markers)
+      : handler;
+  };
+
+  const resolveHandlerForRequest = async (
+    requestedModel: string,
+    out: { markers?: WireMarkers; refusal?: string }
+  ): Promise<ModelHandler> => {
     // 1. Monitor Mode Override
     if (monitorMode) return nativeHandler;
 
@@ -739,11 +823,25 @@ export async function createProxyServer(
       target = model;
     }
 
+    try {
+      const markers = splitWireMarkers(target);
+      if (markers.mode || markers.speed) {
+        out.markers = markers;
+        target = markers.spec;
+      }
+    } catch (err) {
+      if (err instanceof WireMarkerError) {
+        out.refusal = err.message;
+        return nativeHandler;
+      }
+      throw err;
+    }
+
     const invocationMode = detectInvocationMode(target, wasFromModelMap);
 
     // 2a-chain. A PINNED CHAIN from a parent process.
     //
-    // `team` / channel `create_session` resolve the route in the parent and spawn
+    // `team` / `create_session` resolve the route in the parent and spawn
     // the child with explicit specs, because a bare name would make the child
     // re-resolve credentials and open its own 1Password client — one dialog per
     // child instead of one per run (auth/credentials/prehydrate.ts). The cost used
@@ -792,7 +890,11 @@ export async function createProxyServer(
         // differs (a provider it cannot construct), and the remaining candidates
         // are still strictly better than failing the request.
         if (handler) {
-          candidates.push({ name: DISPLAY_NAMES[parsed.provider] ?? parsed.provider, handler });
+          candidates.push({
+            name: DISPLAY_NAMES[parsed.provider] ?? parsed.provider,
+            provider: parsed.provider,
+            handler,
+          });
         }
       }
 
@@ -896,7 +998,11 @@ export async function createProxyServer(
               handler = await getRemoteProviderHandler(candidate.modelSpec, invocationMode);
             }
             if (handler) {
-              candidates.push({ name: candidate.displayName, handler });
+              candidates.push({
+                name: candidate.displayName,
+                provider: candidate.provider,
+                handler,
+              });
             }
           }
 
@@ -1232,11 +1338,21 @@ export async function createProxyServer(
     const handler =
       getLocalProviderHandler(targetModel) ?? (await getRemoteProviderHandler(targetModel));
     const transport = (handler as unknown as { provider?: ProviderTransport })?.provider;
-    if (!transport?.discoverProbeModel) {
+    // A handler that exposes no transport (a catalog provider built as a
+    // try-in-turn handler) still answers from the provider's own dynamic
+    // models catalog when its definition declares one.
+    const definition = getProviderByName(provider);
+    const discover = transport?.discoverProbeModel
+      ? (ex?: ReadonlySet<string>) => transport.discoverProbeModel!(ex)
+      : definition?.modelDiscovery
+        ? (ex?: ReadonlySet<string>) =>
+            discoverProviderProbeModel(provider, definition.displayName, ex)
+        : undefined;
+    if (!discover) {
       return c.json({ provider, model: null, reason: "transport does not support discovery" }, 404);
     }
     try {
-      const outcome = await transport.discoverProbeModel(exclude);
+      const outcome = await discover(exclude);
       return c.json({
         provider,
         model: outcome.model,

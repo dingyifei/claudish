@@ -10,23 +10,18 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EFFORT_LEVELS, isEffortLevel } from "./adapters/base-api-format.js";
+import { setCredentialPromptRole } from "./auth/credentials/prompt-role.js";
 import { isNativeClaudeModelId } from "./classifier-passthrough.js";
 import { ENV } from "./config.js";
 import { setStderrQuiet } from "./logger.js";
 import {
   type ModelDoc,
-  type RecommendedModelGroup,
-  collectRoutingPrefixes,
-  computeQuickPicks,
-  formatListingPrice,
   getAvailableModels,
   getModelsByProvider,
   getProviderList,
   getRecommendedModels,
   getTop100Models,
-  groupRecommendedModels,
   loadModelInfo,
-  normalizePricingDisplay,
   searchModels,
 } from "./model-loader.js";
 import { parseModelParams } from "./model-params.js";
@@ -55,6 +50,7 @@ import { API_KEY_MAP } from "./providers/api-key-map.js";
 import { type KeyProvenance, resolveCredentialProvenance } from "./providers/api-key-provenance.js";
 import { normalizeNativeModelSpec } from "./providers/claude-code-aliases.js";
 import { ensureEndpointsRegistered } from "./providers/endpoint-registration.js";
+import { describeMuseSigningSource } from "./providers/meta-muse/muse-credentials.js";
 import { parseModelChain, parseModelSpec } from "./providers/model-parser.js";
 import { NATIVE_NOT_PROBED } from "./providers/native-route.js";
 import { fetchOllamaModels } from "./providers/ollama-discovery.js";
@@ -66,7 +62,6 @@ import {
   getProviderByName,
 } from "./providers/provider-definitions.js";
 import { resolveProviderSlug } from "./providers/provider-slug-resolve.js";
-import { nativeProviderForVendor } from "./providers/route-candidates.js";
 import {
   type RouteExplanation,
   type RouteWarning,
@@ -74,6 +69,7 @@ import {
   TIER_LABEL,
   explainRoute,
 } from "./providers/routing-rules.js";
+import { nativeShortcutForVendor, renderRecommendedText } from "./recommended-listing.js";
 import { setRecoveryFlagOverrides } from "./recovery/settings.js";
 import { cliAnsi } from "./theme/ansi.js";
 import type { ClaudishConfig } from "./types.js";
@@ -108,13 +104,14 @@ export function getVersion(): string {
  * NOTE: We intentionally do NOT delete `cloud-models-catalog-v3.json`, the cloud
  * models catalog cache. Deleting it would force a cold re-warm on every
  * --models-refresh call. `all-models.json` is not ours to delete either: older
- * claudish builds still read it.
+ * claudish builds still read it. The same holds for `recommended-models-cache.json`,
+ * the pre-`-v2` recommended list that older builds still read and write.
  */
 function clearAllModelCaches(): void {
   const cacheDir = join(homedir(), ".claudish");
   if (!existsSync(cacheDir)) return;
 
-  const cachePatterns = ["pricing-cache.json", "recommended-models-cache.json"];
+  const cachePatterns = ["pricing-cache.json", "recommended-models-cache-v2.json"];
   let cleared = 0;
 
   try {
@@ -268,6 +265,7 @@ export const CLAUDISH_FLAG_ARITY: Readonly<Record<string, ClaudishFlagArity>> = 
   "--effort-override": "value",
   "--pro-on-ultracode": "none",
   "--no-pro-on-ultracode": "none",
+  "--accept-served-model": "none",
   "--op-env": "value",
   "--op": "value",
   "--cost-track": "none",
@@ -813,6 +811,13 @@ export async function parseArgs(args: string[]): Promise<ClaudishConfig> {
     } else if (arg === "--no-pro-on-ultracode") {
       // Escape hatch when it is enabled via config/env: off for this run.
       config.proOnUltracode = false;
+    } else if (arg === "--accept-served-model") {
+      // Some connections serve reasoning-off with a DIFFERENT model (Kimi Code
+      // k3: thinking off is served by K2.8 Preview — the catalog's
+      // `served_model_changes` warning). Without this flag claudish keeps
+      // reasoning on and says why; with it, it sends the disable. Exported as
+      // env so child claudish processes inherit the choice.
+      process.env.CLAUDISH_ACCEPT_SERVED_MODEL = "1";
     } else if (arg === "--op-env" || arg.startsWith("--op-env=")) {
       // The actual 1Password Environment read happens early in index.ts
       // (highest priority). Here we only consume the flag + its value so it
@@ -865,6 +870,10 @@ export async function parseArgs(args: string[]): Promise<ClaudishConfig> {
       await initializeClaudishSkill();
       process.exit(0);
     } else if (arg === "--probe") {
+      // A probe is a diagnostic and never opens a credential dialog. `runCli`
+      // already decided `never` from argv; this lowers it for any other caller
+      // of parseArgs (`auth/credentials/prompt-role.ts`).
+      setCredentialPromptRole("never");
       // Probe models — show fallback chain for each model
       const probeModels: string[] = [];
       while (i + 1 < args.length && !args[i + 1].startsWith("--")) {
@@ -1532,105 +1541,7 @@ async function printRecommendedModels(jsonOutput: boolean, forceUpdate: boolean)
     return;
   }
 
-  const lastUpdated = doc.lastUpdated || "unknown";
-  const { flagship, fast } = groupRecommendedModels(doc.models);
-
-  // Build a native-prefix lookup: vendor slug → its native API provider → shortcuts[0].
-  const providerByName = new Map(BUILTIN_PROVIDERS.map((p) => [p.name, p] as const));
-  const getNativePrefix = (firebaseSlug: string): string | null => {
-    const canonical = nativeProviderForVendor(firebaseSlug);
-    if (!canonical) return null;
-    const def = providerByName.get(canonical);
-    if (!def || !def.shortcuts || def.shortcuts.length === 0) return null;
-    return def.shortcuts[0];
-  };
-
-  const renderGroup = (group: RecommendedModelGroup): void => {
-    const m = group.primary;
-    const rawId = m.id;
-    const modelId = rawId.length > 28 ? `${rawId.substring(0, 25)}...` : rawId;
-    const modelIdPadded = modelId.padEnd(28);
-
-    const pricing = formatListingPrice(m, { compact: true });
-    const pricingPadded = pricing.padEnd(10);
-
-    const context = m.context || "N/A";
-    const contextPadded = context.padEnd(6);
-
-    // Capability glyphs — omit (not blank) when false so the caps column
-    // naturally narrows for models without reasoning/vision.
-    const caps: string[] = [];
-    if (m.supportsTools) caps.push("🔧");
-    if (m.supportsReasoning) caps.push("🧠");
-    if (m.supportsVision) caps.push("👁️");
-    const capabilities = caps.join(" ");
-
-    console.log(`  ${modelIdPadded} ${pricingPadded} ${contextPadded} ${capabilities}`);
-
-    const prefixes = collectRoutingPrefixes(group, getNativePrefix);
-    if (prefixes.length > 0) {
-      const viaLine = prefixes.map((p) => `${p}@`).join(" · ");
-      console.log(`      via: ${viaLine}`);
-    }
-  };
-
-  console.log(`\nRecommended Models (last updated: ${lastUpdated}):\n`);
-
-  if (flagship.length > 0) {
-    console.log("Flagship models");
-    console.log(`  ${"─".repeat(70)}`);
-    for (let i = 0; i < flagship.length; i++) {
-      renderGroup(flagship[i]);
-      if (i < flagship.length - 1) console.log("");
-    }
-  }
-
-  if (fast.length > 0) {
-    if (flagship.length > 0) console.log("");
-    console.log("Fast variants");
-    console.log(`  ${"─".repeat(70)}`);
-    for (let i = 0; i < fast.length; i++) {
-      renderGroup(fast[i]);
-      if (i < fast.length - 1) console.log("");
-    }
-  }
-
-  console.log("");
-  console.log("  Capabilities: 🔧 Tools  🧠 Reasoning  👁️  Vision");
-
-  // Quick picks — compute over the deduped primaries across both buckets.
-  const primaries = [...flagship, ...fast].map((g) => g.primary);
-  const picks = computeQuickPicks(primaries);
-  const pickLines: string[] = [];
-  if (picks.budget)
-    pickLines.push(
-      `    Budget       → ${picks.budget.id} (${normalizePricingDisplay(
-        picks.budget.pricing?.average
-      )})`
-    );
-  if (picks.largeContext)
-    pickLines.push(
-      `    Large ctx    → ${picks.largeContext.id} (${picks.largeContext.context || "N/A"})`
-    );
-  if (picks.mostCapable) pickLines.push(`    Most capable → ${picks.mostCapable.id}`);
-  if (picks.visionCoding) pickLines.push(`    Vision+code  → ${picks.visionCoding.id}`);
-  if (picks.agentic) pickLines.push(`    Agentic      → ${picks.agentic.id}`);
-
-  if (pickLines.length > 0) {
-    console.log("");
-    console.log("  Quick picks:");
-    for (const line of pickLines) console.log(line);
-  }
-
-  console.log("");
-  console.log("  Set default:  export CLAUDISH_MODEL=<model>");
-  console.log("                 or:  claudish --model <model> ...");
-  console.log("");
-  console.log("  For more: claudish --models                     (browse full catalog)");
-  console.log("            claudish --providers                   (list all providers + counts)");
-  console.log("            claudish -s <query>                    (search by keyword)");
-  console.log("            claudish --models-top --models-refresh (refresh from Firebase)");
-  console.log("");
+  console.log(renderRecommendedText(doc, nativeShortcutForVendor));
 }
 
 // Legacy OpenRouter catalog updater was removed when claudish switched to
@@ -1699,6 +1610,8 @@ async function probeModelRouting(
     supportsVision: boolean;
     transportOverride: string | null;
     effectiveStreamFormat: string;
+    /** How the catalog connection is called, from its wire; absent off-catalog. */
+    wireSummary?: string;
   };
 
   /** One model in `--probe --json`: the routing decision, as `explainRoute` made it. */
@@ -1733,6 +1646,44 @@ async function probeModelRouting(
   type LiveProxy = { url: string; shutdown: () => Promise<void> };
 
   /**
+   * The Muse Code credential as a provenance record, through `effectiveLabel`
+   * (the channel for a credential that is not an env var). `probe` is THIS
+   * hop's own result: read after the request, its `signedWith` names the login
+   * that signed it. Lines (`describeMuseSigningSource`):
+   * `Key  Muse Code borrowed copy · Muse Code Power Usage  (signed this probe request)`,
+   * `Key  Muse Code login rejected  (Meta rejected the Muse Code login (HTTP 401): …)`,
+   * `Key  no claudish Muse Code login  (this process reads login files only, …)`.
+   */
+  function museKeyProvenance(probe?: ProbeResult): KeyProvenance {
+    const muse = describeMuseSigningSource({
+      ...(probe?.signedWith ? { signedWith: probe.signedWith } : {}),
+      // Signed, then failed for another reason (a 5xx, a timeout): say how.
+      ...(probe && probe.state !== "live" ? { failure: describeProbeState(probe) } : {}),
+      probed: probe !== undefined,
+    });
+    return {
+      envVar: "",
+      hasValue: muse.present,
+      effectiveMasked: null,
+      effectiveSource: muse.detail,
+      effectiveLabel: muse.label,
+      layers: [],
+    };
+  }
+
+  /**
+   * The chain's provenance was read BEFORE the live requests. A muse@ hop's is
+   * read again AFTER them, from that hop's own probe result, so its Key line
+   * names the login that signed THAT request (or that it was rejected). Both
+   * the `--json` and the TUI/printer paths call this once their probes settle.
+   */
+  function refreshMuseProvenance(chain: ProbeChainLink[]): void {
+    for (const link of chain) {
+      if (link.provider === "meta-muse-code") link.provenance = museKeyProvenance(link.probe);
+    }
+  }
+
+  /**
    * The remedy a credential-less row shows.
    *
    * Reads it off the PROVENANCE rather than naming providers here: a record that
@@ -1759,6 +1710,8 @@ async function probeModelRouting(
   const probeCredentials: CredentialLookup = {
     hintFor(provider) {
       if (getProviderByName(provider)?.isLocal) return "enable local provider in global config";
+      // A dropped no-login muse@ row names the login fix, not an env var it has none of.
+      if (provider === "meta-muse-code") return describeMuseSigningSource().detail;
       const keyInfo = API_KEY_MAP[provider];
       if (!keyInfo?.envVar) return undefined;
       return credentialHintFrom(
@@ -1767,6 +1720,10 @@ async function probeModelRouting(
       );
     },
     provenanceFor(provider) {
+      // muse@ signs with a login, never an env var: its Key line names the
+      // source and the tier (contract §4.3 item 5), from files and process
+      // state only, so a probe in role `never` asks no Keychain question.
+      if (provider === "meta-muse-code") return museKeyProvenance();
       const keyInfo = API_KEY_MAP[provider];
       return keyInfo?.envVar
         ? resolveCredentialProvenance(provider, keyInfo.envVar, keyInfo.aliases)
@@ -1849,36 +1806,48 @@ async function probeModelRouting(
     const resolvedSpec = resolveRemoteProvider(firstReadyRoute.modelSpec);
     const modelName = resolvedSpec?.modelName || parsedModel;
 
+    // A catalog connection is described by its WIRE: the same resolution the
+    // request uses (`buildWireHandler`), so --probe cannot show a composition
+    // the request does not have. This used to be a hand-written provider table
+    // plus a model-name check, i.e. a second guess beside the request's own.
+    const { resolveConnection } = await import("./providers/connection-resolver.js");
+    const { describeConnectionWire } = await import("./providers/wire-handler.js");
+    const { lookupModelForProvider } = await import("./adapters/model-catalog.js");
+    const definitionName = providerName === "gemini" ? "google" : providerName;
+    const resolution = resolveConnection(definitionName, modelName);
+    if (resolution.ok) {
+      const { wire } = resolution.connection;
+      const byApi: Record<string, [string, string]> = {
+        "chat-completions": [
+          definitionName === "openrouter" ? "OpenRouterAPIFormat" : "OpenAIAPIFormat",
+          "openai-sse",
+        ],
+        responses: ["CodexAPIFormat", "openai-responses-sse"],
+        "anthropic-messages": ["AnthropicAPIFormat", "anthropic-sse"],
+        gemini: ["GeminiAPIFormat", "gemini-sse"],
+      };
+      const [adapter, stream] =
+        wire.status === "known" ? byApi[wire.api] : ["(tried in turn)", "(per API)"];
+      return {
+        formatAdapter: adapter,
+        declaredStreamFormat: stream,
+        modelTranslator: "wire",
+        contextWindow: lookupModelForProvider(modelName, definitionName) ?? 0,
+        supportsVision: false,
+        transportOverride: null,
+        effectiveStreamFormat: stream,
+        wireSummary: describeConnectionWire(resolution.connection),
+      };
+    }
+
+    // Not a catalog connection (dynamic subscription, local, LiteLLM, custom
+    // endpoint): each has one fixed composition per provider.
     let formatAdapterName = "OpenAIAPIFormat";
     let declaredStreamFormat = "openai-sse";
 
-    const anthropicCompatProviders = [
-      "minimax",
-      "minimax-coding",
-      "kimi",
-      "kimi-coding",
-      "qwen-token-plan",
-      "qwen-coding",
-      "qwen-payg",
-      "z-ai",
-    ];
-    const isMinimaxModel = modelName.toLowerCase().includes("minimax");
-
-    if (anthropicCompatProviders.includes(providerName)) {
-      formatAdapterName = "AnthropicAPIFormat";
-      declaredStreamFormat = "anthropic-sse";
-    } else if (
-      (providerName === "opencode-zen" || providerName === "opencode-zen-go") &&
-      isMinimaxModel
-    ) {
-      formatAdapterName = "AnthropicAPIFormat";
-      declaredStreamFormat = "anthropic-sse";
-    } else if (providerName === "gemini" || providerName === "antigravity") {
+    if (providerName === "antigravity") {
       formatAdapterName = "GeminiAPIFormat";
       declaredStreamFormat = "gemini-sse";
-    } else if (providerName === "ollamacloud") {
-      formatAdapterName = "OllamaAPIFormat";
-      declaredStreamFormat = "openai-sse";
     } else if (providerName === "litellm") {
       formatAdapterName = "LiteLLMAPIFormat";
       declaredStreamFormat = "openai-sse";
@@ -1888,32 +1857,32 @@ async function probeModelRouting(
       // --probe exists to prevent.
       formatAdapterName = "DevinAPIFormat";
       declaredStreamFormat = "connect-proto";
+    } else if (providerName === "meta-muse-code") {
+      // `museCodeProfile`: Responses only, so --probe muse@… names that path.
+      formatAdapterName = "CodexAPIFormat";
+      declaredStreamFormat = "openai-responses-sse";
     } else {
       formatAdapterName = "OpenAIAPIFormat";
       declaredStreamFormat = "openai-sse";
     }
 
-    const { resolveModelDialect } = await import("./adapters/dialect-manager.js");
-    const modelTranslator = resolveModelDialect(modelName);
-    const modelTranslatorName = modelTranslator.getName();
+    // No dialect is picked by model name any more; the only profile that names
+    // one is the Grok subscription.
+    const modelTranslatorName = providerName === "grok-subscription" ? "GrokModelDialect" : "none";
 
     const TRANSPORT_OVERRIDES: Record<string, string> = {
       litellm: "openai-sse",
       openrouter: "openai-sse",
     };
     const transportOverride = TRANSPORT_OVERRIDES[providerName] || null;
-
-    const modelTranslatorFormat =
-      modelTranslatorName !== "DefaultAPIFormat" ? modelTranslator.getStreamFormat() : null;
-    const effectiveStreamFormat =
-      transportOverride || modelTranslatorFormat || declaredStreamFormat;
+    const effectiveStreamFormat = transportOverride || declaredStreamFormat;
 
     return {
       formatAdapter: formatAdapterName,
       declaredStreamFormat,
       modelTranslator: modelTranslatorName,
-      contextWindow: modelTranslator.getContextWindow(),
-      supportsVision: modelTranslator.supportsVision(),
+      contextWindow: lookupModelForProvider(modelName, definitionName) ?? 0,
+      supportsVision: true,
       transportOverride,
       effectiveStreamFormat,
     };
@@ -1966,6 +1935,7 @@ async function probeModelRouting(
             link.probe = probes[i];
           });
         }
+        refreshMuseProvenance(probe.chain);
 
         const wiring = await computeWiring(probe.chain, probe.explanation.routedModel);
         results.push(chainProbeOf(probe, wiring));
@@ -2155,6 +2125,7 @@ async function probeModelRouting(
     const printable: PrintableModelResult[] = [];
     const results: ProbeModelResult[] = [];
     for (const probe of modelProbes) {
+      refreshMuseProvenance(probe.chain);
       const wiring = await computeWiring(probe.chain, probe.explanation.routedModel);
       const fields = routingFieldsFrom(probe.explanation);
       printable.push({
@@ -2371,6 +2342,7 @@ ${h("OPTIONS")}
   ${green("--effort-override")} ${yellow("<level>")}  Pin reasoning effort verbatim, skipping the per-model clamp
   ${green("--pro-on-ultracode")}       Apply the model's catalog preset while in ultracode (opt-in)
   ${green("--no-pro-on-ultracode")}    Force that off for this run (when enabled in config/env)
+  ${green("--accept-served-model")}     Allow a reasoning-off that the connection serves with another model
   ${green("-y, --auto-approve")}       Skip permission prompts (--dangerously-skip-permissions)
   ${green("--no-auto-approve")}        Explicitly enable permission prompts (default)
   ${green("--dangerous")}              Pass --dangerouslyDisableSandbox to Claude Code
@@ -2536,7 +2508,7 @@ ${h("ENVIRONMENT VARIABLES")}
   ${blue("CLAUDISH_DIAG_MODE")}              Diagnostic output: auto / logfile / off
   ${blue("CLAUDISH_DEBUG")}                  Always enable debug logging: 1 / true ${dim("(same as -d)")}
   ${blue("CLAUDISH_ANTHROPIC_API_BILLING")}  Bill native Claude to your API key ${dim("(see --anthropic-api-billing)")}
-  ${blue("CLAUDISH_MCP_TOOLS")}              MCP tool gating: all / low-level / agentic / channel
+  ${blue("CLAUDISH_MCP_TOOLS")}              MCP tool gating: all / low-level / agentic / session / debug
   ${blue("CLAUDISH_MODEL_OPUS")}             Override model for Opus role
   ${blue("CLAUDISH_MODEL_SONNET")}           Override model for Sonnet role
   ${blue("CLAUDISH_MODEL_HAIKU")}            Override model for Haiku role

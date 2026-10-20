@@ -5,10 +5,18 @@ import {
   isCachedSubscriptionPlan,
   isSlimModelEntry,
   readAllModelsCache,
+  wiresMatchRegistry,
   writeAllModelsCache,
+  writeRouteRegistry,
 } from "./all-models-cache.js";
 import { catalogRouteMatchesProvider } from "./catalog-route-bindings.js";
 import { CATALOG_V3_ACCEPT, type CatalogV3Envelope, parseCatalogV3Envelope } from "./catalog-v3.js";
+import {
+  type CachedRouteRegistry,
+  type RouteRegistry,
+  isRouteRegistry,
+} from "./connection-wire.js";
+import { allConnections, splitOptInConnections } from "./content-use.js";
 import { _clearChatCapabilityIndex } from "./transport/probe-discovery.js";
 
 const DEFAULT_CATALOG_URL =
@@ -33,6 +41,15 @@ function derivePlansUrl(modelsUrl: string): string {
 
 function plansUrl(): string {
   return process.env.CLAUDISH_PLANS_URL ?? derivePlansUrl(catalogUrl());
+}
+
+/** `queryModels?catalog=routes&generationId=<id>` on the same host as the model list. */
+export function buildRoutesUrl(modelsUrl: string, generationId: string): string {
+  const url = new URL(modelsUrl);
+  url.search = "";
+  url.searchParams.set("catalog", "routes");
+  url.searchParams.set("generationId", generationId);
+  return url.toString();
 }
 
 export type DiskCache = DiskCacheV3;
@@ -98,7 +115,9 @@ export function isCatalogWarm(): boolean {
 }
 
 export function _setCatalogEntriesForTest(entries: SlimModelEntry[] | null): void {
-  _catalogEntriesForTest = entries;
+  // The same normalisation as every other way entries reach memory, so a test
+  // seeds exactly what production reads (`content-use.ts`).
+  _catalogEntriesForTest = entries ? entries.map(splitOptInConnections) : entries;
 }
 
 export function _resetCatalogClient(): void {
@@ -107,8 +126,9 @@ export function _resetCatalogClient(): void {
   _warmPromise = null;
 }
 
+/** Every wire id the entry publishes, opt-in included: an exact reverse lookup. */
 function allExternalIds(entry: SlimModelEntry): string[] {
-  return (entry.aggregators ?? []).flatMap((connection) =>
+  return allConnections(entry).flatMap((connection) =>
     typeof connection.externalModelId === "string" ? [connection.externalModelId] : []
   );
 }
@@ -150,6 +170,16 @@ export function externalIdFor(entry: SlimModelEntry, provider: string): string |
   return wireIds.find((wireId) => !isMovingPointer(wireId)) ?? null;
 }
 
+/** Whether `entry` maps `wireId` exactly on a route bound to `provider`, opt-in rows included. */
+function publishesWireIdFor(entry: SlimModelEntry, provider: string, wireId: string): boolean {
+  return allConnections(entry).some(
+    (connection) =>
+      connection.routeStatus === "mapped" &&
+      connection.externalModelId === wireId &&
+      catalogRouteMatchesProvider(connection.route, provider)
+  );
+}
+
 export function resolveExternalId(
   userInput: string,
   provider: string,
@@ -162,6 +192,12 @@ export function resolveExternalId(
     return userInput;
   }
   if (!entries) return null;
+
+  // An id this provider publishes, typed exactly, is its own answer — opt-in
+  // rows included. This is how `meta@muse-spark-1.3-contributor` is sent
+  // verbatim: every step below CHOOSES a wire id, and a chosen one is never a
+  // content-use opt-in (`content-use.ts`).
+  if (entries.some((entry) => publishesWireIdFor(entry, provider, userInput))) return userInput;
 
   const byModelId = entries.find((entry) => entry.modelId === userInput);
   if (byModelId) return externalIdFor(byModelId, provider);
@@ -335,7 +371,19 @@ export async function refreshCatalog(
   options: RefreshCatalogOptions = {}
 ): Promise<RefreshOutcome> {
   if (catalogWarmDisabled()) return { kind: "fetch_failed", reason: "disabled" };
+  // A generation can activate between the model pages and the registry read.
+  // Never mix two: start over once, then report the mismatch.
+  const first = await refreshCatalogOnce(timeoutMs, options);
+  if (first.kind === "fetch_failed" && first.reason === "generation_mismatch") {
+    return refreshCatalogOnce(timeoutMs, options);
+  }
+  return first;
+}
 
+async function refreshCatalogOnce(
+  timeoutMs: number,
+  options: RefreshCatalogOptions
+): Promise<RefreshOutcome> {
   const entries: SlimModelEntry[] = [];
   let generationId: string | undefined;
   let generatedAt: string | undefined;
@@ -407,7 +455,22 @@ export async function refreshCatalog(
     return { kind: "fetch_failed", reason: planResult.reason };
   }
 
-  const models = entries.flatMap((entry) => {
+  const registryResult = await fetchRouteRegistry(timeoutMs, generationId);
+  if (!registryResult.ok) {
+    if (registryResult.reason === "incompatible") {
+      return { kind: "incompatible", serverContractVersion: registryResult.serverContractVersion };
+    }
+    return { kind: "fetch_failed", reason: registryResult.reason };
+  }
+  const routeRegistry: CachedRouteRegistry = { generationId, registry: registryResult.registry };
+  if (!wiresMatchRegistry(entries, routeRegistry, generationId)) {
+    return { kind: "fetch_failed", reason: "incomplete" };
+  }
+
+  // The disk keeps the RAW rows (validated above, and what older builds read);
+  // memory gets them split, exactly as `readAllModelsCache` hands them out.
+  const normalised = entries.map(splitOptInConnections);
+  const models = normalised.flatMap((entry) => {
     const id = externalIdFor(entry, "openrouter");
     return id ? [{ id }] : [];
   });
@@ -418,6 +481,7 @@ export async function refreshCatalog(
     models,
     plans: planResult.plans,
     catalogGenerationId: generationId,
+    routeRegistry,
   };
 
   writeAllModelsCache(cache, options.cachePath);
@@ -428,7 +492,7 @@ export async function refreshCatalog(
   // withholds models the refresh just described. Its doc comment already said
   // "after a catalog refresh" — nothing had ever called it.
   _clearChatCapabilityIndex();
-  _memCache = entries;
+  _memCache = normalised;
   _warmPromise = Promise.resolve();
   return {
     kind: "refreshed",
@@ -495,6 +559,29 @@ async function fetchSubscriptionPlans(
   return { ok: true, plans };
 }
 
+async function fetchRouteRegistry(
+  timeoutMs: number,
+  generationId: string
+): Promise<
+  | { ok: true; registry: RouteRegistry }
+  | FetchFailure
+  | { ok: false; reason: "empty" | "generation_mismatch" }
+> {
+  const result = await fetchEnvelope<{ mode?: string; registry?: unknown }>(
+    buildRoutesUrl(catalogUrl(), generationId),
+    timeoutMs
+  );
+  if (!result.ok) return result;
+  if (result.envelope.generationId !== generationId) {
+    return { ok: false, reason: "generation_mismatch" };
+  }
+  const { registry } = result.envelope.data;
+  if (result.envelope.data.mode !== "routes" || !isRouteRegistry(registry)) {
+    return { ok: false, reason: "empty" };
+  }
+  return { ok: true, registry };
+}
+
 function startCatalogWarm(): Promise<void> {
   if (_warmPromise) return _warmPromise;
   const promise = refreshCatalog(8000).then((result) => {
@@ -510,6 +597,34 @@ export async function warmCatalog(): Promise<void> {
 
 export async function ensureCatalogReady(timeoutMs = 5000): Promise<void> {
   if (isCatalogWarm() || (readAllModelsCache()?.entries.length ?? 0) > 0) return;
+  await waitForCatalogWarm(timeoutMs);
+}
+
+/**
+ * Like {@link ensureCatalogReady}, for the request path: a cache written before
+ * claudish read wires has models but no route registry, and no request may be
+ * built from it. Such a cache is refreshed rather than accepted.
+ */
+export async function ensureRouteRegistryReady(timeoutMs = 5000): Promise<void> {
+  const cache = readAllModelsCache();
+  if (cache?.routeRegistry) return;
+  // Models cached, registry missing or of another generation (an older claudish
+  // rewrote the models): fetch only the routes of THIS generation — one small
+  // request instead of the whole refresh.
+  if (cache && !catalogWarmDisabled()) {
+    const result = await fetchRouteRegistry(timeoutMs, cache.catalogGenerationId);
+    if (result.ok) {
+      const routeRegistry = { generationId: cache.catalogGenerationId, registry: result.registry };
+      if (wiresMatchRegistry(cache.entries, routeRegistry, cache.catalogGenerationId)) {
+        writeRouteRegistry(routeRegistry);
+        return;
+      }
+    }
+  }
+  await waitForCatalogWarm(timeoutMs);
+}
+
+async function waitForCatalogWarm(timeoutMs: number): Promise<void> {
   await Promise.race([
     startCatalogWarm(),
     new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
