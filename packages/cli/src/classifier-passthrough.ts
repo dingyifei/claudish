@@ -2,7 +2,7 @@
 // auto-mode permission classifier to native Anthropic while the main loop runs
 // on another provider, and prepare the detected request for that hop.
 //
-// Detection itself lives in behavior/harness.ts, with every other Claude Code
+// Detection itself lives in hooks/harness.ts, with every other Claude Code
 // prompt anchor we match on. This module owns configuration and the payload
 // rewrite, and stays dependency-light (a type import plus the synchronous
 // catalog reader) so it can be unit-tested in isolation and imported from the

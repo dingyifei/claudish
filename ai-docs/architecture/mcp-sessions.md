@@ -1,4 +1,4 @@
-> The 15-tool MCP surface and its four groups, the sessions behind it (panes, records, polling, resizing), `run_prompt`'s two paths, the removed channel push, and the progress keepalive.
+> The 16-tool MCP surface and its four groups, the sessions behind it (panes, records, polling, resizing), `run_prompt`'s two paths, the removed channel push, and the progress keepalive.
 >
 > Extracted from `CLAUDE.md` (v7.64.0). Indexed in [`README.md`](./README.md).
 
@@ -155,8 +155,8 @@ not answered (RB2).
 open; `to` is the session event of the new state (`sessionEventFor`: `running`, `tool_executing`,
 `completed`, `failed`, `cancelled`, `timeout`, …), never another wait (the phase table has no
 wait-to-wait edge). The vocabulary outlived the push it was named for: the field is a record
-contract the monitor reads, so it keeps those words. It is append-only because an observer polling the directory (the magus
-`claudish` plugin monitor) must see a wait that opened and closed between two of its reads — a
+contract outside observers read, so it keeps those words. It is append-only because an observer polling the directory
+must see a wait that opened and closed between two of its reads — a
 marker file that exists only during the wait cannot give it that.
 
 The writer is the pane's `onTransition` hook: synchronous, every wire-state change, never
@@ -188,14 +188,15 @@ every runtime file (`output.log`, `events.jsonl`, `tokens.json`, `waits.jsonl`, 
   "startedAt": "2026-10-02T10:00:00.000Z",
   "model": "<as the caller asked for it>",
   "timeoutSeconds": 600,             // effective: min(requested ?? 600, 3600)
-  "claudeSessionId": "<the child's uuid>"
+  "claudeSessionId": "<the child's uuid>",
+  "setupFrom": "/abs/caller/project" // OPTIONAL — present only when the child inherits a settings layer
 }
 ```
 
-It exists for observers OUTSIDE this process — the magus `claudish` plugin monitor polls the
-sessions directory and reports progress to the Claude Code window that started a run.
+It exists for observers OUTSIDE this process, which poll the sessions directory to report
+progress to the Claude Code window that started a run.
 `claudeSessionId` is the pane's `--session-id` uuid, the transcript's basename. For a pane session
-`mcpPid` is also the pane record's owner, and the watchers make the monitor's liveness inference
+`mcpPid` is also the pane record's owner, and the watchers make an observer's liveness inference
 sound: when the writer dies, its panes die with it.
 
 **`hostPid` is structural, computed once at startup** (`hostPidFrom`, `mcp-session/parent-session.ts`).
@@ -242,9 +243,11 @@ server's own `hostPid`.
 ### `meta.json` — the final record, and `events.jsonl`'s assistant lines
 
 `meta.json` is written once, at the terminal transition and before the pane is reaped, through
-`toMetaRecord`. It keeps every 10.4.0 key under its 10.4.0 name, because the monitor reads
-`status` (an unknown value reads as `failed`), `terminalReason`, `elapsedSeconds`,
-`turnsCompleted`, `toolCallCount`, `costUsd` and `exitCode`:
+`toMetaRecord`. Its existence is the run's end record: the magus `claudish-usage` skill and the
+multimodel `team` and `delegate` commands wait, bounded, for this file to appear. It keeps every
+10.4.0 key under its 10.4.0 name, because the monitor reads `status` (an unknown value reads as
+`failed`), `terminalReason`, `elapsedSeconds`, `turnsCompleted`, `toolCallCount`, `costUsd` and
+`exitCode`:
 
 - `status`: COMPLETED → `completed`; FAILED and EMPTY → `failed`; CANCELLED → `cancelled`;
   TIMEOUT → `timeout`;
@@ -260,6 +263,22 @@ server's own `hostPid`.
 
 `events.jsonl` carries one `assistant` line per main-chain message id, first-seen order, each once,
 which is exactly what the monitor counts as replies (RB5).
+
+### Hook records in an MCP session
+
+When hooks are loaded ([`hooks.md`](hooks.md)), an MCP session's records gain these, all
+additive:
+
+- `<sessionDir>/hook-inbox.jsonl`, created (0600) for **every** child before it spawns and named in
+  the child's `CLAUDISH_HOOK_INBOX`. The child's proxy appends `stop`, `inject`, `annotate`, `end` and
+  `capped` lines; the server reads it at each settle and deletes it at reap.
+- `events.jsonl` anomaly keys: `hook_injection_delivered`, `hook_injection_dropped:<reason>`,
+  `hook_injection_not_read`, `hook_hold_error`, `hook_hold_watchdog`.
+- `get_diagnostics` adds `pendingHookInputs`, and its `phase` can read `SETTLING` while
+  `sessionIdle` hooks run. The row `state` stays `RUNNING`, with activity `hook`, which `sessionEventFor`
+  reports as `running`, never `tool_executing`. `pendingInputs` still counts caller input only.
+- A one-shot session that a hook extends stays `RUNNING` across its turn chain, and its output grows
+  turn by turn: each chain turn's answer is appended when the turn is recorded, before any hook runs.
 
 ### Diagnostics are captured unconditionally, and reachable from the API
 
@@ -317,10 +336,72 @@ into one unattributable file. The capture **redacts at write time** now that it 
 only a path a user opted into: a 401/403 body routinely echoes the credential that failed,
 and `get_diagnostics` hands these records to an agent.
 
-## MCP Tools (15 total)
+### A work_dir child inherits the caller's settings layer
+
+Claude Code reads project-scope settings (`enabledPlugins`, hooks, permissions, `env`) only from
+`<cwd>/.claude/settings{,.local}.json`; it does not walk up to the repository root. A
+`create_session` child runs with `work_dir` as its cwd, so before MTL-185 every plugin the
+caller's project enables was off in it and `--agent dev:qa-engineer` was refused
+(`agent_rejected`). Measured on Claude Code 2.1.306 (session `dev-fix-20261022-023522-f75563b5`):
+
+| Child cwd | Flags | Agents listed |
+|---|---|---|
+| caller project (E1) | none | the full list (24) |
+| sandbox inside the repo (E2) | none | the 5 built-ins |
+| sandbox inside the repo (E8, E16) | `--settings` = the caller's layer | identical to E1 |
+| sandbox outside the repo (E5) | `--settings` = the caller's layer | user-scope installs only: `dev` at the user row's version (9.2.0, not 9.4.0); `designer`, `madbench`, `code-search`, `code-simplifier` absent |
+| sandbox outside the repo (E13) | the layer + one `--plugin-dir` per install row | identical to E1 |
+
+What `createSession` does now (`mcp-session/inherited-settings.ts`, `session-manager.ts`):
+
+- `setup_from` defaults to the server's cwd (the caller's project) and is skipped when it resolves
+  to the child's own cwd, whose files Claude Code already reads. `setup_from: null` opts out: the
+  child's argv and files are byte-for-byte what they were. An explicit `setup_from` that is not an
+  existing directory, or a value that is neither a string nor null, is refused as `invalid_args`;
+  the implicit default is not checked.
+- The layer is `settings.json`, then `settings.local.json`, then every caller `--settings` value
+  (both `--settings v` and `--settings=v`), merged in that order: objects deep, arrays
+  concatenated without duplicates, scalars later-wins.
+- **Exactly one `--settings` reaches the child.** Claude Code keeps only the LAST one (E14: the
+  root settings then `{}` lists the 5 built-ins; E15, reversed, the full list), and claudish's
+  child runner merges only the first bare `--settings` into its own overlay (`claude-runner.ts`).
+  A second token would replace either the inherited layer or claudish's overlay (statusLine,
+  `forceLoginMethod`, `editorMode`), and losing the overlay fails the pane at boot. So the caller's
+  `--settings` are folded into the file and removed from argv.
+- `permissions.additionalDirectories` is removed: it is `--add-dir` in settings form, and the main
+  checkout's `settings.local.json` carries one that would re-open reads outside `work_dir`.
+- The layer is written to `<sessionDir>/inherited-settings.json`, mode 0600, because
+  `settings.local.json` can carry `env` secrets. Nothing is written to `work_dir` or `setup_from`.
+  `spawn.json` records `setupFrom`. A file that is not a JSON object fails the call as
+  `invalid_args`, before any pane starts.
+- The child claudish copies that layer into its own overlay, `~/.claudish/settings-<pid>-<ts>.json`
+  (`createTempSettingsFile`, then `mergeUserSettingsIfPresent` in `claude-runner.ts`), so the
+  overlay carries the same secrets and is 0600 too. Up to v14.4.1 it was 0644 (MTL-207). The
+  `mode` option of `writeFileSync` applies only when it CREATES a file: an overwrite keeps the
+  old bits (measured on Bun 1.4.0, a 0644 file overwritten with `mode: 0o600` stays 0644). So
+  the merge calls `chmodSync(…, 0o600)` before it writes, and a chmod failure skips the write.
+  `claude-runner-settings-mode.test.ts` pins umask 022, because a runner with umask 077 passes
+  the old code. Overlays left behind by older versions are MTL-258.
+
+Known gaps, not carried: exact plugin versions outside the repo (needs per-row `--plugin-dir`,
+E13, which depends on Claude Code's undocumented install-row keying); project `.claude/skills`,
+`.claude/commands` and `.mcp.json`; project hooks with relative paths, which resolve against
+`work_dir`. `team` needs none of this: its slots run in the server's cwd.
+
+An inherited layer also turns on the caller's plugin hooks in the child, and those hooks keep
+per-cwd state: in the live run they wrote `.claude/.coaching/state.json` and `.mnemex/` into the
+sandbox. A `work_dir` that must stay pristine needs `setup_from: null`.
+
+To re-measure the table, ask Claude Code for an agent that does not exist:
+`(cd <dir> && env -u CLAUDECODE claude <flags> --agent __probe__ -p hi </dev/null)` prints
+`--agent '__probe__' not found. Available agents: …` and exits before any model request, so a
+matrix of cwds and flag sets costs nothing. `env -u CLAUDECODE` lets it run from inside a
+session.
+
+## MCP Tools (16 total)
 
 - **Low-level** (3): `run_prompt`, `list_models`, `search_models`
-- **Agentic** (3): `preflight`, `team`, `report_error`
+- **Agentic** (4): `preflight`, `team`, `report_error`, `allowance_status`
 - **Session** (8): `create_session`, `send_input`, `get_output`, `cancel_session`,
   `list_sessions`, `get_diagnostics`, `capture_session`, `resize_session`
 - **Debug** (1): `compare_models`
@@ -335,6 +416,31 @@ The billing column is the non-obvious half: subscription-vs-metered is a propert
 of the PROVIDER, not the model, so the same bare name can be free through a plan
 or billed per token depending on which credential is present — which is precisely
 what a caller cannot see from the model id.
+
+**`preflight` judges a model by its ROUTING CHAIN** (`providers/preflight-chain.ts`). It used to
+plan with `route()` and probe only the primary, so a model whose first hop failed got "❌" and
+"Drop or replace before running" even when a later hop served it (six models behind one expired Zen
+Go key on 2026-10-21; `model-failures-2026-10-21.md`, D6). Now `preflightModel` takes the kept hops
+from `explainRoute` → `probeTargets` (the chain `--probe` shows, in order) and probes each until one
+is live. A failed hop is followed by `ProbeResult.chainAction`, which `probeLink` sets with
+`decideHopFailure`, the SAME function `FallbackHandler` uses (`adapters.md`): advance, or stop here
+because a real request would stop here too (a connection fault, a stream failure, a credential hold
+on a metered hop). Two walker defaults stop rather than guess: a non-live result with no
+`chainAction` (`no-decision`, e.g. `key-missing`), and a probe that throws (`probe-error`). A native
+Claude name is never probed (the third outcome). Metered hops are probed like any other: a configured
+key is consent, and the runtime would use that hop.
+
+Output contract: the table's Provider, Billing and Model spec describe the SERVING hop; Status is
+`✅ live · hop i/n`, `❌ <state> · chain stops at hop i/n` or `❌ every hop failed (n)`, with
+` (+k untried)`; every failed hop is listed under "Failed hops:" with its probe spec, billing word
+and where the chain went; "Drop or replace before running" lists only models no hop serves. The
+billing counts follow the serving hop.
+
+Cost: at most one probe per kept hop, stopping at the first live one, so a model whose first hop
+serves costs what it always did. `timeout_ms` applies PER HOP; the worst case per model is hops ×
+`timeout_ms`, carried by `heartbeat: true` and a progress message per hop
+(`preflight: <model> · hop i/n`). Preflight models a FRESH chain: `FallbackHandler` starts at its
+`lastSuccessIndex` in a long-lived proxy, preflight always at hop 1, which is what a new session sees.
 
 **The polling verbs are the frozen mod contract v1** (`pane/contract.ts`, summarised in
 `pane-session.md`): `list_sessions` answers `{contract_version, capabilities, sessions}` with one
@@ -357,6 +463,15 @@ binary that passes the version floor but lacks the op. `team` gains the same ver
 `cancel`, `resize`). Why the size is the viewer's and what resizing costs the screen heuristics:
 `pane-session.md`, "Terminal size".
 
+`allowance_status` is the read-only source of the mod's allowance band: `{contract_version,
+capabilities, allowance, reason?}`, where `allowance` is the `claudish.allowance.v1` report that
+`claudish account forecast --json` prints (the allowance service's `report()`), or `null` with a
+`reason` when no Codex account is configured or the report fails. It is in `agentic`, not
+`session`, because it reads no session; it is not in `NESTED_MCP_TOOL_NAMES`, so a nested server
+never lists it. The answer is model-visible: no project path, session ids cut to 8 characters.
+Contract and discovery lifecycle: `pane-session.md` § The `allowance` capability; the model:
+`allowance.md`.
+
 The tool list is pinned by an EXACT frozen array in `mcp-session/e2e-sessions.test.ts`, so
 adding or removing a tool without updating that test fails CI. That is deliberate:
 it is a wire contract, and an accidental change to the tool surface should be loud.
@@ -366,12 +481,12 @@ Tool gating via the `CLAUDISH_MCP_TOOLS` env var (lower-cased, `resolveToolGroup
 
 | Value | Tools |
 |---|---|
-| unset, `all` | all 15 |
+| unset, `all` | all 16 |
 | `low-level` | `run_prompt`, `list_models`, `search_models` |
-| `agentic` | `preflight`, `team`, `report_error` |
+| `agentic` | `preflight`, `team`, `report_error`, `allowance_status` |
 | `session` | the 8 session tools |
 | `debug` | `compare_models` |
-| `channel`, or any other value | all 15, plus one stderr line naming the value and the valid ones (`unknownToolModeWarning`); for `channel` it says the group was renamed to `session` |
+| `channel`, or any other value | all 16, plus one stderr line naming the value and the valid ones (`unknownToolModeWarning`); for `channel` it says the group was renamed to `session` |
 
 Unknown values keep selecting everything, because a server that lists fewer tools than its host
 expects fails later and quietly. The stderr line is there so a typo is not read as `all` with
@@ -379,7 +494,7 @@ no trace.
 
 `session` was `channel` until 10.7.0. The rename removed the old name with no alias, per the
 thesaurus rule, so `channel` now falls into the unknown-value rule and selects everything. The
-stderr startup line shows `tools: channel, 15 tools` after the unknown-value warning, but an MCP
+stderr startup line shows `tools: channel, 16 tools` after the unknown-value warning, but an MCP
 host does not show stderr.
 `compare_models` moved to `debug` at the same time: it sends one prompt to several models in
 sequence and shows raw answers, which is a route check, not work. Real multi-model work is `team`.
@@ -532,7 +647,7 @@ the same facts from the records. The frames were never a keepalive either (next 
 
 Where the facts are now: `list_sessions` rows (`state`, `activity`, `idle_seconds`, accounting),
 `get_output`, `get_diagnostics`, `capture_session`, and the session records (`spawn.json`,
-`waits.jsonl`, `meta.json`, `events.jsonl`, `screen.txt`), which the magus monitor reads and which
+`waits.jsonl`, `meta.json`, `events.jsonl`, `screen.txt`), which outside observers read and which
 are byte-identical to before. `waits.jsonl` keeps the same event names in its `to` field.
 `team` progress is `team(mode:"status")`. The `notifications/progress` keepalive stays.
 

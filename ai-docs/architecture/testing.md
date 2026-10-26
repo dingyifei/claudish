@@ -18,8 +18,8 @@
 `scripts/guard-real-config.ts` — the thing `bun run test:safe` runs the suite
 under — does two separate jobs, and conflating them is how each keeps decaying.
 
-**It SNAPSHOTS files.** `GUARDED` lists `~/.claudish/config.json` and
-`~/.claudish/all-models.json`. Each is read before the run and compared after.
+**It SNAPSHOTS files.** `GUARDED` lists the config, the catalog caches and sentinel, and
+the credential stores below. Each is read before the run and compared after.
 Present and changed → restored from the snapshot. Absent before and present
 after → DELETED, because on a clean machine a test fixture that survives becomes
 the machine's first real catalog, and a cold cache is indistinguishable from a
@@ -27,6 +27,21 @@ poisoned one to every caller. Present but unreadable → it refuses and says so,
 which is why `snapshot()` establishes presence with `existsSync` separately from
 reading the bytes: folding "unreadable" into "absent" would make the delete
 branch destroy the file.
+
+**Credential files are SECRET entries, and their rule is different.** `codex-oauth.json`,
+`grok-oauth.json`, `gemini-oauth.json`, `kimi-oauth.json`, the Muse stores and
+`accounts/state.json` get no `.guard-backup` sidecar (a second plaintext copy of a real login
+that `claudish logout` never removes); the in-memory snapshot is the only restore path. A secret
+is restored only when the run left it DELETED, unreadable, unparseable or without a non-empty
+`refresh_token`, through a same-directory temp file created 0600 and renamed over it. A secret
+the run left VALID but different is KEPT with a warning, because Codex and Grok rotate refresh
+tokens: a concurrent claudish process may have refreshed during the run, and writing the old
+document back reinstates a consumed refresh token (`refresh_token_reused`, which can revoke the
+grant). Only a mode change the run made is reported; a login that was already 0644 before the run
+is the developer's state. SIGINT and SIGTERM are forwarded to the child so Ctrl-C still restores.
+Added 2026-10-21 after a full run deleted the real `codex-oauth.json`: a test-only singleton reset
+replaced `CodexOAuth`'s instance, the credential authority kept the old one, and a test's
+`credentials.logout()` reached it. Reset singletons IN PLACE.
 
 **It PREVENTS three things outright,** via env vars set on the child:
 
@@ -211,6 +226,68 @@ drained the event loop and exited 0 before `process.exit(code)`. The shutdown no
 holds the loop with an interval until the reap ends. A test of an exit code under
 signals needs `--rerun-each`: one run hides a race that loses more often than it wins.
 
+## A test run never writes into a real session's records (the preload)
+
+A suite run inside a claudish pane (a `create_session` runner, a `team` slot) inherits the pane's
+session variables, and `captureUpstreamError` appended the suite's test doubles (`stub`,
+`fixture-upstream-error`) to `~/.claudish/sessions/<id>/upstream-errors.jsonl`, so that session's
+`get_diagnostics` listed them as upstream failures (`model-failures-2026-10-21.md`, D5).
+
+`scripts/test-preload.ts` deletes `SESSION_ENV_VARS` from `process.env` before the first test file
+loads. The six names live in the import-free `scripts/session-env-vars.ts`, each the literal of the
+production constant whose writer follows it: `CLAUDISH_UPSTREAM_ERROR_LOG`, `CLAUDISH_HOOK_INBOX`,
+`CLAUDISH_HOOK_SESSION`, `CLAUDISH_TOKEN_FILE`, `CLAUDISH_PUBLISHED_TOKEN_FILE`,
+`CLAUDISH_PANE_CHILD`. Neither file imports production code: that would load `hooks/`, `config.ts`
+and the token tracker ahead of the module-scope snapshots tests rely on. A new session-record
+writer means a new name in that list.
+
+**Three bunfig.toml files** register the preload: the repo root, `packages/cli` and
+`packages/macos-bridge`. bun reads `bunfig.toml` from the working directory only and never walks
+up (measured on 1.3.10 and 1.4.0), and the suite runs from all three.
+
+**The trap: a child spawned with no `env` option gets the ORIGINAL environment back.** Measured
+2026-10-22: `Bun.spawn`/`Bun.spawnSync` on 1.3.10 and 1.4.0, and `node:child_process` on 1.3.10 (the
+CI pin; 1.4.0's `child_process` sees the deletion). So the preload covers in-process writers (D5's
+observed records) and children given `env: { ...process.env }`, and two more layers close the rest:
+
+- `scripts/guard-real-config.ts` deletes the same names from the OS environment of a `test:safe`
+  run, so no descendant can inherit them.
+- `scripts/spawn-env.test.ts` fails on any `Bun.spawn`, `Bun.spawnSync` or `node:child_process`
+  spawn/exec/fork in test code (`*.test.ts(x)` and anything under a `test-helpers/` directory)
+  whose options are not an object literal with an `env` key. It parses with the TypeScript
+  compiler API, so a comment cannot satisfy it. A site whose options cannot be read statically goes
+  in its allowlist with the file, the line text and the reason. 42 sites lacked `env` when it
+  landed; each got `env: { ...process.env }`.
+
+Two pane tests "fail inside a pane by design" (`launcher/magmux-wrapper.test.ts`,
+`team-grid.e2e.test.ts`). With `CLAUDISH_PANE_CHILD`, `CLAUDISH_PANE_CWD` and `MAGMUX_SOCK` set,
+magmux-wrapper measured 16 pass / 9 fail both before and after the preload: the 9 come from
+`MAGMUX_SOCK` (the ambient-multiplexer branch), which is not a session-record variable and stays
+inherited. team-grid.e2e was 7 / 0 both times in that simulation.
+
+## Clearing provider keys: derive the list, never hand-write it
+
+`routing-rules.test.ts` cleared a hand list of 24 key names that missed `POE_API_KEY` and every
+bundled vendor's key (D4). `test-helpers/provider-credential-env.ts` derives the list:
+`providerCredentialEnvVars()` is every `apiKeyEnvVar`/`apiKeyAliases` in `BUILTIN_PROVIDERS` and
+`PREDEFINED_ENDPOINTS` (`providerKeyEnvVars()`), the credential names no definition declares
+(taken from the reader's constant where one exists: `DEVIN_API_KEY_ENV`,
+`VERTEX_PROJECT_ENV_VARS`), and every `CUSTOM_<NAME>_KEY` present; `providerBaseUrlEnvVars()` is
+every declared `baseUrlEnvVars`. `clearProviderCredentialEnv()` deletes both and returns the
+restore function. A test that needs "no provider key" uses it, so a new provider cannot reopen the
+hole.
+
+## Credential files: seams and a redirected HOME
+
+`GrokOAuth`, `KimiOAuth` and the Devin reader re-read their credential files when they change
+(`credential-files.md`), so a test that reaches one without its path seam reads, and through a
+refresh may write, the developer's real login. Use `setGrokOAuthPathForTesting`,
+`setKimiOAuthPathForTesting`, `setKimiDeviceIdPathForTesting`, `KimiOAuth._resetForTests()` and
+`setDevinCredentialsPathForTesting`. A test file that imports `auth/credentials/authority.ts` or
+`auth/kimi-oauth.ts` should also run in a child spawned with `HOME` set to a temp directory in the
+child's environment (Bun resolves `homedir()` from the environment a process starts with, never
+from an in-process assignment), so a missed seam lands there.
+
 ## Pane tests: a real magmux, a fake child, nothing left behind
 
 MCP `team` slots and `create_session` run as interactive Claude Code in headless magmux panes
@@ -221,8 +298,8 @@ MCP `team` slots and `create_session` run as interactive Claude Code in headless
 magmux would test our model of it instead.
 
 **The child is the fake, never Claude Code.** `pane/test-helpers/fake-interactive-child.ts` is
-started through `CLAUDISH_BIN` (a `*.ts` value becomes `bun run <file>`). It draws the REPL with
-lines copied from the phase-2 screen fixtures, reads raw keystrokes with the key semantics measured
+started through `CLAUDISH_BIN` (a `*.ts` value becomes `bun --no-env-file run <file>`). It draws
+the REPL with lines copied from the phase-2 screen fixtures, reads raw keystrokes with the key semantics measured
 from the real REPL, and writes its transcript by TEMPLATING real records — never hand-written ones.
 A scenario is chosen by `--model fake-<scenario>`, or, in the contract suites' marker mode
 (`contract-fake-model`), by markers in the prompt: `@@TOOL@@`, `@@HANG@@` (accepted, never

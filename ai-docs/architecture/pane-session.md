@@ -235,7 +235,10 @@ pane; for a declared wrapper its `editorOverride` is `delegated` ("the wrapper m
 mode itself"). If vim mode is on anyway, the gate refuses to type (`vim_mode`) and the prompt fails
 with `vim editing mode is on` — at once when the published view already says so, else after the
 in-flight send's ready wait (≤ 10 s) — instead of sitting unsent. The API-key dialog was not recaptured on 2.1.290 (it needs a foreign route with
-`ANTHROPIC_API_KEY` set); its marker is the verbatim 2.1.287 text.
+`ANTHROPIC_API_KEY` set); its marker is the verbatim 2.1.287 text. It cannot occur in a pure-proxy
+pane: such a pane child sets no `ANTHROPIC_API_KEY` (and deletes an inherited one), only the placeholder
+`ANTHROPIC_AUTH_TOKEN`, which alone suppresses login (`applyProxyPlaceholderAuth`; verified on
+Claude Code 2.1.304, where an env key raised "Detected a custom API key in your environment").
 
 **An unknown `--agent` is refused by the child itself**, which is why the old `claude -p` agent
 probe was deleted (D11): with two validators the cheap one always decides and the real one is never
@@ -610,8 +613,10 @@ run the user's profile.
 
 - **The snapshot.** The owner passes its environment as JSON in `CLAUDISH_PANE_ENV` — inherited,
   never written to disk, the same exposure class as the variables themselves. The child claudish
-  (`pane/child-env.ts`, imported first by `index.ts`) sets every snapshot key, removes every key the
-  snapshot lacks except the shell-managed ones, then deletes `CLAUDISH_PANE_ENV`. A profile that
+  (`pane/child-env.ts`, imported by `index.ts` right after `launch-guard.ts`) sets every snapshot
+  key, removes every key the snapshot lacks except the shell-managed ones, then deletes
+  `CLAUDISH_PANE_ENV`. The markers and the snapshot are control variables: no env file in the
+  child's cwd can set them (`launch-env.ts`, `ai-docs/architecture/hooks.md`). A profile that
   re-exports `OPENAI_API_KEY` or `CLAUDE_CONFIG_DIR` is undone. On Linux a snapshot over 131,000
   bytes fails the start (`MAX_ARG_STRLEN` is 131,072 per string).
 - **The shim.** `SHELL=<ctl>/sh-shim`, set after the snapshot is taken: `[ "$1" = -l ] && shift;
@@ -628,7 +633,9 @@ run the user's profile.
   `CLAUDISH_UPSTREAM_ERROR_LOG`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` when the owner left
   it unset (it suppresses side calls billed on the routed model), with `CLAUDE_CODE_NATIVE_CURSOR=1`
   under the same rule (traffic off makes Claude self-draw a reverse-video cursor on the faint
-  placeholder, which the input gate reads as `box_not_empty`).
+  placeholder, which the input gate reads as `box_not_empty`). For every child, also
+  `CLAUDISH_HOOK_INBOX` (the owner-created hook inbox) and `CLAUDISH_HOOK_SESSION`
+  (`{"kind","id","role"}`); see [`hooks.md`](hooks.md).
 - **`MAGMUX_*` survives in the child.** magmux injects `MAGMUX_SOCK` into the pane; it is excluded
   from the snapshot and kept when the snapshot is applied, so the child knows it is already inside a
   multiplexer and never wraps itself in a second magmux.
@@ -639,8 +646,10 @@ run the user's profile.
   argv, and any positional token or `--`, by claudish's own value-consumption rule). After
   `parseArgs` the child asserts it is interactive, not a team run, with no positional prompt;
   otherwise it prints `claudish: pane child refused: <reason>` and exits 64 (FAILED `child_exited`).
-- `CLAUDISH_PANE_ENV` and `CLAUDISH_PANE_CWD` (`PANE_LAUNCH_VARS`) are deleted from Claude Code's
-  own environment. `CLAUDISH_PANE_CHILD` is KEPT there; the next section says why.
+- `CLAUDISH_PANE_CHILD`, `CLAUDISH_PANE_CWD`, `CLAUDISH_HOOK_INBOX` and `CLAUDISH_HOOK_SESSION`
+  survive the snapshot. `CLAUDISH_PANE_ENV`, `CLAUDISH_PANE_CWD` and the two hook markers
+  (`PANE_LAUNCH_VARS`) are deleted from Claude Code's own environment, so the model never sees the
+  inbox path. `CLAUDISH_PANE_CHILD` is KEPT there; the next section says why.
 
 **One level of nesting.** A `create_session` child (gpt-6.1-sol) once called the claudish MCP
 `create_session` itself; that session (#969aa2) failed `prompt_not_accepted`. It was a claudish MCP
@@ -818,6 +827,15 @@ on its panes: without them a SIGKILLed MCP server would leave REPLs running and 
    first spawn on a root, a process sweeps it once (`ensureSwept`): records whose owner is dead and
    whose watcher is gone are killed after identity checks and removed; a recordless
    `magmux-c<pid>-*.sock` whose owner is dead is probed and cleaned.
+
+   **A process table without this process decides nothing.** Every table read maps a `ps` failure
+   to `[]` (EPERM in a macOS sandbox that refuses the setuid `/bin/ps`, EAGAIN/EMFILE, `maxBuffer`),
+   and an empty table reads as "owner dead, watcher gone". So the sweep checks
+   `processTableTrusted` on each read and, when this process is absent, keeps the pane: no kill,
+   no unlink. Measured 2026-10-21: in the madbench home sandbox a voter's nested MCP server ran the
+   sweep on the shared root and deleted a live voter's launch dir and record about 4 s after it
+   started. A nested MCP server also does not sweep at all: it registers no session tools and never
+   spawns a pane.
 3. **Shutdown hooks.** SIGINT, SIGTERM, SIGHUP and, for the MCP server, stdin EOF/close run the
    owner's `before` (the MCP server ends its session and team records there) and then reap every pane
    in parallel, then exit 128 + n (0 for stdin). `stats-buffer.ts` used to exit synchronously on
@@ -885,6 +903,16 @@ reserves N panes before a run's spawn loop; each start consumes one, whether it 
   to the box-reading path or to print mode: one validator per fact. The release job bundles the
   magmux pinned in `.github/magmux.env` (v0.18.0), test.yml runs the pane suites against that pin,
   and release.yml checks the pin against `MIN_MAGMUX_VERSION`.
+- **The `--version` probe must settle on its own deadline, never on the child's exit.**
+  `assertMagmuxAvailable` shares ONE in-flight probe per binary with every caller, so a probe that
+  never settles hangs every later `create_session` and team run in the process (a long-lived MCP
+  server for its whole life; CI shard pane-1of6 for 15 minutes, run 39713744446). execFile's
+  `timeout` does not bound it: it sends SIGTERM and then waits for the child to close, and a stand-in
+  that ignores SIGTERM held the probe 20 s on bun 1.3.10. `runMagmuxVersion` therefore keeps its own
+  5000 ms timer: on expiry it rejects `magmux_unavailable: <path> --version failed: no answer in
+  5000 ms`, SIGKILLs the child and destroys its pipes (a grandchild may still hold them). The shared
+  entry is cleared on settle, so the next caller probes afresh; only successes are cached. Any new
+  per-process latch on a child process needs the same rule.
 - **Latent, outside this driver:** `team-grid.ts` (CLI `--grid`) does not pass `--sock-dir`, so an
   inherited `MAGMUX_SOCK_DIR` would move its socket (F7).
 
@@ -911,8 +939,9 @@ terminals absorb, so a late pane `exit` cannot overturn a CANCELLED or TIMEOUT.
 | phase | wire state | leaves by |
 |---|---|---|
 | BOOTING | STARTING | gate `ready` (IDLE, or ADMITTING with a queued prompt); boot dialog, blocked screen, 90 s → FAILED; binding check failed → FAILED `pane_lost` |
-| ADMITTING | STARTING for the prompt the session was created with, else RUNNING | gate `ok` with history evidence, or the witness → RUNNING; a stop row (vim mode, boot dialog, `bad_request`, an unexpected code), a panel command, or 30 s → FAILED `prompt_not_accepted` / `first_run_dialog` (created prompt) or back to IDLE with `send_not_accepted` (a later send) |
-| RUNNING | RUNNING | question → QUESTION; permission → PERMISSION; `decide` → IDLE (`continue`) or COMPLETED / EMPTY / FAILED |
+| ADMITTING | STARTING for the prompt the session was created with, else RUNNING | gate `ok` with history evidence, or the witness → RUNNING; a stop row (vim mode, boot dialog, `bad_request`, an unexpected code), a panel command, or 30 s → FAILED `prompt_not_accepted` / `first_run_dialog` (created prompt) or back to IDLE with `send_not_accepted` (a later send); an unaccepted hook injection in a one-shot session → SETTLING (`hook_admit_abandoned`), which concludes on the chain so far |
+| RUNNING | RUNNING | question → QUESTION; permission → PERMISSION; `decide` → IDLE (`continue`) or COMPLETED / EMPTY / FAILED; with a hook binding and idle work, `settle_hold` → SETTLING |
+| SETTLING | RUNNING (activity `hook`) | only with a hook binding: the settled turn is recorded and `sessionIdle` runs. `hold_inject` → IDLE (an injection is admitted next); `hold_rewake` → RUNNING (same turn); `turn_continue` → IDLE; the verdict → COMPLETED / EMPTY / FAILED. See [`hooks.md`](hooks.md) |
 | IDLE | AWAITING_INPUT | queued send → ADMITTING; background re-wake → RUNNING (same turn); clean exit after `/exit` or ≥ 1 settled turn → COMPLETED |
 | QUESTION | AWAITING_INPUT | the tool resolves → RUNNING; `onBlocked` verdict → FAILED |
 | PERMISSION | AWAITING_PERMISSION | same as QUESTION |
@@ -937,7 +966,8 @@ type and new fields may only be added.
   and out, `cost_usd` (always null for native Claude routes — Claude Code's own cost is API-rate
   pricing, fictional spend for a subscription user; D12), tool calls, turns completed,
   `last_activity_at`, `idle_seconds`, `activity` (`thinking`, `background`, `finishing`, a tool name,
-  `AskUserQuestion`; unknown values mean busy) and `pane`.
+  `AskUserQuestion`, `hook` while a settled turn's hooks run; unknown values mean busy) and `pane`.
+  `hook` needed no version change, because an unknown value already meant busy.
 - `reason_detail` (added within v1, 2026-10-16) is one line, at most 160 characters, saying why
   `reason`: for `api_error` the provider's `error.message` from the LAST record of the upstream-error
   capture (`errors/<slot>-upstream.jsonl` for team, `upstream-errors.jsonl` for a session), else the
@@ -964,6 +994,18 @@ type and new fields may only be added.
   leave the machine. Null before the first step and on rows built from disk (no live follower,
   as for `activity`); kept after the turn settles until the next turn opens. `pane/slot-steps.ts`
   (`stepOf`), fed by `applyAssistant` in `pane/transcript-follower.ts`.
+- `agent_requested` and `agent` (added within v1, 2026-10-23, MTL-231) say which subagent a slot
+  runs, as two plain values with no "applied" verdict between them. `agent_requested` is the value
+  of the last `--agent` in the child's final flags (`requestedAgentOf`): `buildChildClaudeFlags`
+  has already folded the `agent` argument and any `--agent` in `claude_flags` into one pair, so the
+  flags are the one source. `agent` is the latest `{"type":"agent-setting","agentSetting":…}`
+  record of the child's OWN transcript. Claude Code writes it at line 2, before the first prompt,
+  and repeats it during the session, so `applyRecord` reads it before any turn is open and the last
+  one wins. Null means the transcript has none: no agent, a refused agent (`agent_rejected`: the
+  child exits before writing one), or not written yet. The pair is the mod's whole test: requested
+  and loaded agree, or `agent` is null and `reason` says why. Unlike `recent`, both survive on rows
+  built from disk: team `status.json` and session `meta.json` carry `agentRequested` and `agent`,
+  and `spawn.json` carries `agentRequested` when there is one.
 - Verbs: `team(mode="list")` → `{contract_version, capabilities, runs}`; `team(mode="status")` adds
   `contract_version`, `capabilities` and a `run` row to its payload; `team(mode="cancel")` and
   `cancel_session` return per-slot `{state, changed}`; `team(mode="capture")` and `capture_session`
@@ -977,6 +1019,50 @@ type and new fields may only be added.
   runs). A path holds at most one ACTIVE run.
 - `contract_version: 1` and `capabilities` let the mod tell a pre-contract claudish from an
   unreachable server without parsing prose.
+
+### The `allowance` capability (additive within v1)
+
+The allowance band (multi-subscription pools, `accounts.md`) reaches the mod through one more
+read-only verb. `CAPABILITIES` (`pane/contract.ts`) lists `"allowance"` in the same change that
+registers `allowance_status` (`mcp-server.ts`), and never without it: announcing a capability whose
+verb is unknown would send every mod into the unsupported state for nothing. Every v1 answer's
+`capabilities` now carries it (`list_sessions`, `team` list/status).
+
+- **No version bump.** The installed mod (`claudish-source.ts` `classify`) declines any answer whose
+  `contract_version !== 1`, so a v2 would blank the run band for every user on plugin 2.10.x. The
+  capability is additive, as `resize` was; the plugin bumps its own version (2.11.0) instead.
+- **Verb:** `allowance_status({provider?: "codex", horizon_hours?: number})` →
+  `{contract_version: 1, capabilities, allowance: AllowanceReport | null, reason?: string}`.
+  `AllowanceReport` is the zod schema `claudish.allowance.v1` in
+  `auth/accounts/allowance-report-schema.ts` (`allowanceStatusAnswerSchema` for the whole answer),
+  the same report `claudish account forecast --json` prints. `allowance: null` carries a one-line
+  `reason` (no account pool for the provider, the report failed). Fields are only ever added. It
+  is in the `agentic` group (so in the default `all`) and NOT in `NESTED_MCP_TOOL_NAMES`. Bad
+  arguments (`provider` other than `codex`, `horizon_hours` outside 1–168) are a JSON
+  `ContractError` `invalid_args`.
+- **Model-visible.** The answer reaches the model as a tool result: it carries no project, and a
+  session id is at most 8 characters (the schema rejects a longer one). The tool description says it
+  reports local usage of this machine's claudish sessions.
+- **Discovery lifecycle, independent of runs.** The run poll asks list answers only while a run is
+  watched, so a session that never delegates would never see the capability. The allowance poll
+  therefore has its own lifecycle:
+  1. On mod load and on every claudish MCP server (re)connect, call `allowance_status` once.
+  2. The tool is unknown, the call errors, or `capabilities` lacks `allowance` → state
+     `unsupported`: band hidden, re-probed only on the next reconnect (logged as a decline).
+  3. Supported → poll every 60 s, backing off to 5 min while `status` is `insufficient-evidence`
+     (or `allowance` is null), and stopping while the server is disconnected.
+  4. A list answer that announces `allowance` (a run being watched) moves `unsupported` → probe at
+     once.
+- **Decoding, mod side.** A closed-set check on `level`, finite numbers, every string through
+  `sanitize`, and `trajectory.spark48` drawn only when every character is in the `sparkline` glyph
+  set `▁▂▃▄▅▆▇█▒▓┊` and space (the schema enforces the same set). The band shows only while an alert
+  is ≥ `warn`.
+- **Golden answers.** `auth/accounts/allowance-status-golden.ts` holds the three answers the magus
+  plugin's `fake-claudish.ts` replays verbatim: `GOLDEN_ALLOWANCE_WARN` (band shown),
+  `GOLDEN_ALLOWANCE_NO_EVIDENCE` (`insufficient-evidence`: hidden, 5 min back-off) and
+  `GOLDEN_ALLOWANCE_UNAVAILABLE` (`allowance: null`). The unsupported case is the MCP client's
+  unknown-tool error, not an answer of ours. A contract test validates each golden against the
+  schema, so the fake cannot drift from the server.
 
 ## Where to look
 
@@ -997,6 +1083,7 @@ type and new fields may only be added.
 | `pane/child-env.ts` | the pane child: snapshot, cwd, pane-child refusal; `inMcpSession`/`isPaneChild` and the nested refusal |
 | `mcp/nested-mode.ts` | the nested MCP tool list and instructions |
 | `pane/contract.ts` | the frozen mod contract v1 |
+| `auth/accounts/allowance-report-schema.ts`, `auth/accounts/allowance-status-golden.ts` | the `allowance` capability's answer schema (`claudish.allowance.v1`) and its golden answers |
 | `pane/session-registry.ts` | the child's session-registry record, by session id (telemetry) |
 | `scripts/boot-canary.ts` | boot every spawn shape against one Claude Code binary; `.github/workflows/boot-canary.yml` runs it per release on macOS and Linux |
 | `scripts/pane-drive.ts` | drive one session from the command line (`--fake <scenario>` for the hermetic fake) |

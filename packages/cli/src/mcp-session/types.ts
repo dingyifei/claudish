@@ -1,5 +1,8 @@
 // ─── MCP Session Types ───────────────────────────────────────────────────────
 
+import type { HookEngine } from "../hooks/engine.js";
+import type { SessionInfo as HookSessionInfo } from "../hooks/public.js";
+import type { SessionHookBinding } from "../hooks/session/binding.js";
 import type { FailureReason, PaneSessionOptions, SlotState, SlotStep } from "../pane/index.js";
 
 /**
@@ -84,6 +87,10 @@ export interface SessionInfo {
   activity: string | null;
   /** SlotRow.recent: the current turn's last steps; null before the first and when read from disk. */
   recent: SlotStep[] | null;
+  /** SlotRow.agent_requested: the `--agent` the child was started with; absent or null = none. */
+  agentRequested?: string | null;
+  /** SlotRow.agent: the transcript's `agent-setting`; absent or null = none written. */
+  agent?: string | null;
   /** Set on FAILED / EMPTY / CANCELLED / TIMEOUT; null otherwise (incl. COMPLETED). */
   reason: FailureReason | null;
   detail: string | null;
@@ -143,6 +150,14 @@ export interface SessionCreateOptions {
   claudishFlags?: string[];
   cwd?: string;
   /**
+   * The directory whose `.claude/settings{,.local}.json` the child inherits. Claude
+   * Code reads project settings only from `<cwd>/.claude`, so a child in another
+   * `cwd` would otherwise lose every plugin the caller's project enables. The layer
+   * (with the caller's own `--settings` folded in) becomes the child's ONE
+   * `--settings` file, `<sessionDir>/inherited-settings.json`. Absent → today's flags.
+   */
+  setupFrom?: string;
+  /**
    * Use this id instead of minting a random one. Must be unique among live sessions;
    * a collision throws rather than silently adopting the existing session.
    */
@@ -189,4 +204,20 @@ export interface SessionManagerOptions {
   parentEnv?: Record<string, string | undefined>;
   /** @internal test-only pane timing seams (X-M7); production never passes them. */
   paneTimings?: PaneSessionOptions["timings"];
+  /**
+   * The hook engine pane bindings are built from. Default: the process engine
+   * (`loadHooksOnce()`), awaited before the first pane spawn. Tests pass their own.
+   */
+  hookEngine?: () => Promise<HookEngine | null>;
+  /** @internal test seam: the magmux binary every pane is spawned with (H-6) */
+  magmuxBinary?: string;
+  /**
+   * @internal test seam (§11.5): the binding for one session, instead of the real one.
+   * Return null for no binding.
+   */
+  hookBinding?: (ctx: {
+    session: HookSessionInfo;
+    inboxPath: string | null;
+    engine: HookEngine | null;
+  }) => SessionHookBinding | null;
 }

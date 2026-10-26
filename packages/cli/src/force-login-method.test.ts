@@ -16,6 +16,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { claudeCodeKeychainServiceCandidates } from "./auth/claude-code-facts.js";
 import {
   buildClaudishSettingsOverlay,
   defaultKeychainAnthropicProbe,
@@ -500,7 +501,8 @@ describe("defaultKeychainAnthropicProbe — the real probe", () => {
     // reading the token or raising a Keychain prompt.
     const source = defaultKeychainAnthropicProbe.toString();
     expect(source).toContain("find-generic-password");
-    expect(source).toContain("Claude Code-credentials");
+    expect(source).toContain("claudeCodeKeychainServiceCandidates");
+    expect(claudeCodeKeychainServiceCandidates({})).toContain("Claude Code-credentials");
     expect(source).not.toContain('"-w"');
     expect(source).not.toContain("'-w'");
   });

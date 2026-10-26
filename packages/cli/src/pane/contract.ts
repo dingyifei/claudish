@@ -11,7 +11,11 @@
 
 export const CONTRACT_VERSION = 1;
 
-/** v1 announces exactly these. `resize` is additive: it needs magmux >= 0.15.1. */
+/**
+ * v1 announces exactly these. `resize` is additive: it needs magmux >= 0.15.1.
+ * `allowance` is additive too: the `allowance_status` tool answers
+ * `claudish.allowance.v1` (allowance architecture §3.4).
+ */
 export const CAPABILITIES = [
   "list",
   "status",
@@ -20,11 +24,12 @@ export const CAPABILITIES = [
   "capture_since_seq",
   "capture_spans",
   "resize",
+  "allowance",
 ] as const;
 
 export interface ContractMeta {
   contract_version: 1;
-  /** v1: exactly CAPABILITIES */
+  /** v1: exactly CAPABILITIES (fields and capabilities are only ever added) */
   capabilities: string[];
 }
 
@@ -149,7 +154,8 @@ export interface SlotRow {
   /** seconds since last_activity_at; null in terminal states */
   idle_seconds: number | null;
   /** RUNNING: tool name, "thinking", "background" (waiting on background agents), or "finishing" (the
-   * model's message ended; waiting for Claude Code's end-of-turn record, typically while Stop hooks run);
+   * model's message ended; waiting for Claude Code's end-of-turn record, typically while Stop hooks run),
+   * or "hook" (the turn settled and claudish's session hooks run before the verdict);
    * AWAITING_PERMISSION: blocked tool; AWAITING_INPUT on a question: "AskUserQuestion"; otherwise null.
    * Treat unknown values as "busy". */
   activity: string | null;
@@ -160,6 +166,13 @@ export interface SlotRow {
    * turn settles until the next turn starts. Each summary is one line (≤ 100 chars), credentials
    * masked; never a whole tool input and nothing from a tool result. `pane/slot-steps.ts` */
   recent: SlotStep[] | null;
+  /** [additive] the subagent the caller asked for: the `--agent` value claudish passed to the
+   * child (from `agent`, or from `claude_flags`); null when none. `requestedAgentOf` */
+  agent_requested: string | null;
+  /** [additive] the subagent Claude Code actually loaded: the latest `agent-setting` record of the
+   * child's own transcript. null when the transcript has none: no agent, a rejected agent
+   * (`reason: "agent_rejected"`), or not written yet. Kept on rows built from disk. */
+  agent: string | null;
 }
 
 /** One step of a slot's turn: an assistant text, thinking or tool_use block. */

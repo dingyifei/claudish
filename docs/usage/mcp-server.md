@@ -6,7 +6,7 @@ Claudish isn't just a CLI. It's also an MCP server that exposes external AI mode
 
 Claude can call Grok, GPT-5, or Gemini mid-conversation to get a second opinion, or delegate a task to another model as a full async session that it polls and answers with `send_input`.
 
-The server exposes **15 tools** across four groups: low-level (3), agentic (3), session (8), and debug (1).
+The server exposes **16 tools** across four groups: low-level (3), agentic (4), session (8), and debug (1).
 
 ### Requirements for `team` and sessions
 
@@ -67,6 +67,9 @@ routing straight to the provider's API.
 - `model` (required) - Model name or model spec. A bare name auto-routes to the best provider (e.g., `kimi-k3`, `glm-5.3`); `provider@model` pins the provider (e.g., `google@gemini-4-argon`, `or@x-ai/grok-4.7`).
 - `prompt` (required) - The prompt to send
 - `system_prompt` (optional) - System prompt for context
+- `user_required_provider` (optional) - `true` when you, the user, named the provider: the `provider@model` spec is sent as given. Without it, a `provider@` on a cloud catalog model is removed so claudish routing picks the provider from your setup; the answer names what was removed. Local providers, custom URLs and chains are never changed
+- `user_required_model` (optional) - `true` when you, the user, named this exact model. Without it, a bare name outside the recommended list starts nothing: a name that is not a model answers `unknown_model:`, a catalog model that is not recommended answers `not_recommended:`, both with the matching recommended ids and the whole recommended list
+- `effort` (optional) - Reasoning effort for this request (`none` … `max`). Take it from the `list_models` effort table; `default` keeps Claude Code's own. Omitted while the model has a row in the table, nothing runs and the answer is `needs_effort:` with that row. Sent as `output_config.effort` and mapped onto the levels the model's connection publishes; ignored for a bare Claude name
 
 There is no output-limit parameter. The request carries no `max_tokens`, so the provider applies
 its own default.
@@ -118,11 +121,16 @@ List recommended models with pricing and capabilities.
 - Context window
 - Capabilities (Tools, Reasoning, Vision)
 
+After the models, a **Recommended effort by task type** table from the cloud models catalog: a
+row per model, a column per task type (`planning`, `implementation`, `code_review`, …). The
+calling agent picks the column for its task and passes each model's cell as `team` `efforts` or
+`create_session` / `run_prompt` `effort`. claudish never guesses the task type itself.
+
 ---
 
 ### `search_models`
 
-Search all OpenRouter models.
+Search all OpenRouter models. The answer starts with the recommended models that match the query (by id, family or vendor, newest first); its `Use with:` line names only a recommended model, or tells you to call `list_models` when none matches. The OpenRouter listing and catalog names below it are for exploring: a bare name outside the recommended list is refused by `team`, `create_session` and `run_prompt` (`not_recommended:`).
 
 **Parameters:**
 - `query` (required) - Search term (name, provider, capability)
@@ -172,6 +180,9 @@ interactive Claude Code session in its own headless magmux pane (see "Requiremen
 - `mode` (required) - One of: `run`, `status`, `list`, `capture`, `cancel`, `resize`, `judge`, `run-and-judge`
 - `path` - Session directory path (must be within current working directory). Required by every mode except `list`
 - `models` - Model IDs to run (required for `run` and `run-and-judge`). Native Claude names (`opus`, `sonnet`, `haiku`, `internal`) are runnable slots too
+- `user_required_provider` - The `models` / `judges` entries whose provider you, the user, named, exactly as written there. A `provider@` on a cloud catalog model is removed so claudish routing picks the provider from your setup; the answer names what was removed. Local providers, custom URLs and chains are never changed
+- `user_required_model` - The `models` / `judges` entries you, the user, named as exact models. Every other bare name outside the recommended list starts nothing and answers `unknown_model:` or `not_recommended:` with the matching recommended ids and the whole recommended list
+- `efforts` - Reasoning effort per model, e.g. `{"gpt-6-luna": "high", "kimi-k3": "max"}`. Keys must match a `models` entry exactly. Take each level from the `list_models` effort table. The slot pins it on every request (`--effort-override`); a model without an entry keeps Claude Code's own effort. Omitted while a model has a row, nothing starts and the answer is `needs_effort:` with the rows; `{}` keeps Claude Code's own effort for every model
 - `judges` - Model IDs to use as judges (default: same as runners)
 - `input_file` - Path to a file holding the task prompt (preferred for anything longer than a sentence)
 - `input` - Task prompt as inline text. If neither is given, an `input.md` already in the session directory is used
@@ -227,6 +238,20 @@ Report a claudish error to developers. Always ask the user for consent before ca
 
 ---
 
+### `allowance_status`
+
+Read-only. Reports the Codex account pool of this machine: each account's remaining capacity, the
+burn rate, any projected gap with its remedy, the trajectory, and each Claude Code session's share.
+It is the same report `claudish account forecast --json` prints (`claudish.allowance.v1`), wrapped
+as `{contract_version, capabilities, allowance, reason?}`. With no Codex account pool, `allowance`
+is `null` and `reason` says why. It sends nothing to any vendor.
+
+**Parameters:**
+- `provider` (optional) - `codex`, the only pool reported today
+- `horizon_hours` (optional) - Forecast horizon, 1–168 hours (default 168)
+
+---
+
 ## Sessions
 
 `create_session` starts an external model session asynchronously. Each session is an interactive
@@ -255,16 +280,16 @@ The session tools are in the `session` group, which `all` (the default) includes
 
 | `CLAUDISH_MCP_TOOLS` | Tools |
 |---|---|
-| unset, `all` | all 15 |
+| unset, `all` | all 16 |
 | `low-level` | `run_prompt`, `list_models`, `search_models` |
-| `agentic` | `preflight`, `team`, `report_error` |
+| `agentic` | `preflight`, `team`, `report_error`, `allowance_status` |
 | `session` | `create_session`, `send_input`, `get_output`, `cancel_session`, `list_sessions`, `get_diagnostics`, `capture_session`, `resize_session` |
 | `debug` | `compare_models` |
-| any other value | all 15, with a warning on stderr |
+| any other value | all 16, with a warning on stderr |
 
 Inside a session that claudish itself started (a `create_session` or `team` pane), the server runs in nested mode. Whatever `CLAUDISH_MCP_TOOLS` says, it offers at most the four one-shot tools (`run_prompt`, `compare_models`, `list_models`, `search_models`) and no session tools. A model-running `claudish` launched from that session's shell (`-p`, interactive, `team run`) exits 64 with `nested session refused`. One level of nesting is the limit.
 
-Any other value still selects all 15 tools, and the server writes one line to stderr naming the
+Any other value still selects all 16 tools, and the server writes one line to stderr naming the
 value and the valid ones:
 
 ```
@@ -339,7 +364,11 @@ is interactive and waits for `send_input`.
 - `timeout_seconds` (optional) - Session timeout in whole seconds, 1-3600 (default: 600). A fractional value is rounded and an out-of-range one clamped, so `spawn.json` always carries an integer in that range
 - `agent` (optional) - Claude Code subagent the session runs as, e.g. `dev:reviewer`
 - `claude_flags` (optional) - Other Claude Code / claudish flags and their values, space-separated, never positional text (write `--allowedTools Read,Bash`; a value after a Claude Code switch, as in `--brief now`, would be the session's first prompt and is refused). Flags the pane owns (`-p`, `--resume`, `--model`, …) and print-mode-only flags (`--max-turns`, `--max-budget-usd`, …) are refused
+- `user_required_provider` (optional) - `true` when you, the user, named the provider. A `provider@` on a cloud catalog model is removed so claudish routing picks the provider from your setup; the answer names what was removed. Local providers, custom URLs and chains are never changed
+- `user_required_model` (optional) - `true` when you, the user, named this exact model. Without it, a bare name outside the recommended list starts nothing: a name that is not a model answers `unknown_model:`, a catalog model that is not recommended answers `not_recommended:`, both with the matching recommended ids and the whole recommended list
+- `effort` (optional) - Reasoning effort for the whole session, from the `list_models` effort table. Pinned on every request (`--effort-override`), over one in `claude_flags`. `default` keeps Claude Code's own; omitted while the model has a row, nothing starts and the answer is `needs_effort:`
 - `work_dir` (optional) - Working directory for the session (default: current directory)
+- `setup_from` (optional) - Directory whose `.claude/settings.json` and `settings.local.json` the session inherits, so a session in another `work_dir` keeps your project's plugins and agents. Default: your project directory, when `work_dir` differs from it. `null` keeps the session on `work_dir`'s own settings only
 
 **Returns:** `{ session_id: "...", state: "STARTING" }` as soon as the pane exists; Claude Code then boots in it.
 
@@ -471,8 +500,7 @@ the same for a team slot.
 
 Every `create_session` session keeps its record under `~/.claudish/sessions/<session_id>/`
 (`CLAUDISH_SESSIONS_DIR` overrides the root). Tools that watch sessions from outside the MCP
-server — such as the magus `claudish` plugin's monitor — read these files; they are a stable
-contract.
+server read these files; they are a stable contract.
 
 | File | Written | Contents |
 |------|---------|----------|
@@ -663,7 +691,7 @@ its files.
 **Check if MCP server starts:**
 ```bash
 OPENROUTER_API_KEY=sk-or-v1-... claudish --mcp
-# Should output: [claudish] MCP server started (tools: all, 15 tools)
+# Should output: [claudish] MCP server started (tools: all, 16 tools)
 ```
 
 **Test the tools:**
@@ -673,6 +701,12 @@ Use Claude Code and ask it to list available MCP tools. You should see all 15: `
 ```bash
 CLAUDISH_MCP_TOOLS=session OPENROUTER_API_KEY=sk-or-v1-... claudish --mcp
 # [claudish] MCP server started (tools: session, 8 tools)
+```
+
+**Write the debug log** (`logs/` in the server's working directory; standard output stays
+JSON-RPC only):
+```bash
+claudish --mcp --debug-claudish      # or -d, or CLAUDISH_DEBUG=1
 ```
 
 **Check magmux** (needed by `team` and sessions):

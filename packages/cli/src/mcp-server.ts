@@ -1,5 +1,3 @@
-#!/usr/bin/env bun
-
 /**
  * Claudish MCP Server
  *
@@ -11,19 +9,24 @@
  * Run with: claudish --mcp (stdio transport)
  */
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { config } from "dotenv";
+import { EFFORT_LEVELS, type EffortLevel, isEffortLevel } from "./adapters/base-api-format.js";
 import { searchCatalogModels } from "./adapters/model-catalog.js";
+import type { AllowanceStatusAnswer } from "./auth/accounts/allowance-report-schema.js";
 import { prehydrateCredentialsForSpawn } from "./auth/credentials/prehydrate.js";
 import { setCredentialPromptRole } from "./auth/credentials/prompt-role.js";
-import { isSubscriptionProvider } from "./handlers/shared/remote-provider-types.js";
+import { writeFileAtomic } from "./fs-atomic.js";
+import { loadHooksOnce } from "./hooks/index.js";
+import { type ProtocolStdout, isolateProtocolStdout } from "./hooks/output-capture.js";
+import { initLogger, log } from "./logger.js";
 import { SessionManager } from "./mcp-session/index.js";
+import { resolveSetupFrom } from "./mcp-session/inherited-settings.js";
 import { parentSessionForCall } from "./mcp-session/parent-session.js";
 import { NESTED_INSTRUCTIONS, NESTED_MCP_TOOL_NAMES } from "./mcp/nested-mode.js";
 import {
@@ -37,7 +40,12 @@ import {
   runPromptViaClaudeCode,
   stopAllClaudeCodePrintChildren,
 } from "./mcp/run-prompt-claude-code.js";
-import { type RecommendedModelsDoc, getRecommendedModels } from "./model-loader.js";
+import {
+  type RecommendedModelEntry,
+  type RecommendedModelsDoc,
+  getRecommendedModels,
+  readLastRecommendedModels,
+} from "./model-loader.js";
 // Imported for the predicate only. child-env's import-time bootstrap is a no-op here:
 // a claudish MCP server is never the pane child (it carries no CLAUDISH_PANE_CWD).
 import { inMcpSession } from "./pane/child-env.js";
@@ -57,15 +65,30 @@ import {
   sockRootFor,
 } from "./pane/index.js";
 import { findAvailablePort } from "./port-manager.js";
+import { readAllModelsCache } from "./providers/all-models-cache.js";
+import { latestEffortRecommendations } from "./providers/effort-recommendations.js";
 import { ensureEndpointsRegistered } from "./providers/endpoint-registration.js";
 import { compareByReleaseDateDesc } from "./providers/model-ordering.js";
-import { isLocalProviderName } from "./providers/model-parser.js";
-import { NATIVE_NOT_PROBED, nativeRouteFor } from "./providers/native-route.js";
+import { isLocalProviderName, parseModelChain, parseModelSpec } from "./providers/model-parser.js";
+import { nativeRouteFor } from "./providers/native-route.js";
 import { renderOpFailureBlock } from "./providers/onepassword.js";
-import { isReadyState, probeLink } from "./providers/probe-live.js";
-import { route } from "./providers/routing-rules.js";
+import {
+  type PreflightModelResult,
+  preflightModel,
+  renderPreflightReport,
+} from "./providers/preflight-chain.js";
+import { probeLink } from "./providers/probe-live.js";
+import type { ProbeTarget } from "./providers/probe-runner.js";
+import { BUILTIN_PROVIDERS } from "./providers/provider-definitions.js";
+import { catalogModelId, gatherRouteCandidates } from "./providers/route-candidates.js";
+import {
+  DEFAULT_FALLBACK_PROVIDER,
+  effectiveDefaultProvider,
+  loadRoutingRules,
+  matchRoutingRuleKey,
+} from "./providers/routing-rules.js";
 import { createProxyServer } from "./proxy-server.js";
-import { nativeShortcutForVendor, renderRecommendedMarkdown } from "./recommended-listing.js";
+import { renderEffortTableMarkdown, renderRecommendedMarkdown } from "./recommended-listing.js";
 import { sanitizeForReport } from "./redact.js";
 import {
   type ModelStatus,
@@ -93,16 +116,11 @@ import {
 import type { ProxyServer } from "./types.js";
 import { VERSION } from "./version.js";
 
-// Load environment variables.
-//
-// `quiet: true` is REQUIRED, not cosmetic: this process speaks MCP JSON-RPC over
-// STDOUT, and dotenv v17 otherwise prints a banner there —
-//   [dotenv@17.2.3] injecting env (0) from .env -- tip: …
-// — the moment a .env exists in the cwd. That single non-JSON line corrupts the
-// stream, so the host (Claude Code) fails to initialize the server and the user
-// silently gets NO claudish tools. index.ts already passes quiet for the same
-// reason; this call is the one the MCP path actually hits.
-config({ quiet: true });
+// No `.env` load here. `index.ts` loads the working directory's `.env` through the
+// allowlist (dotenv-allowlist.ts) before it imports this module, and that is the only
+// `.env` load claudish has. Claude Code starts this server in a checkout before its
+// folder-trust dialog, so a second, unfiltered load here would hand the checkout every
+// name the allowlist refused (`CLAUDE_PATH`, `NODE_OPTIONS`, base URLs, the pane markers).
 
 // Get __dirname equivalent in ESM
 const __filename = fileURLToPath(import.meta.url);
@@ -229,17 +247,31 @@ async function loadAllModels(forceRefresh = false): Promise<any[]> {
     if (!response.ok) throw new Error(`API returned ${response.status}`);
     const data = await response.json();
     const models = data.data || [];
-    mkdirSync(CLAUDISH_CACHE_DIR, { recursive: true });
-    writeFileSync(
-      OPENROUTER_MODELS_CACHE_PATH,
-      JSON.stringify({ lastUpdated: new Date().toISOString(), models }),
-      "utf-8"
-    );
+    try {
+      writeFileAtomic(
+        OPENROUTER_MODELS_CACHE_PATH,
+        JSON.stringify({ lastUpdated: new Date().toISOString(), models })
+      );
+    } catch (err) {
+      // The fetched list is still the answer; only the cache is lost.
+      log(
+        `[mcp] OpenRouter models cache write failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
     return models;
-  } catch {
-    if (existsSync(OPENROUTER_MODELS_CACHE_PATH)) {
-      const cacheData = JSON.parse(readFileSync(OPENROUTER_MODELS_CACHE_PATH, "utf-8"));
-      return cacheData.models || [];
+  } catch (err) {
+    log(
+      `[mcp] OpenRouter models fetch failed: ${err instanceof Error ? err.message : String(err)}`
+    );
+    try {
+      if (existsSync(OPENROUTER_MODELS_CACHE_PATH)) {
+        const cacheData = JSON.parse(readFileSync(OPENROUTER_MODELS_CACHE_PATH, "utf-8"));
+        return cacheData.models || [];
+      }
+    } catch (cacheErr) {
+      log(
+        `[mcp] OpenRouter models cache unreadable: ${cacheErr instanceof Error ? cacheErr.message : String(cacheErr)}`
+      );
     }
     return [];
   }
@@ -266,7 +298,7 @@ async function getProxy(): Promise<ProxyServer> {
       false, // not monitor mode
       process.env.ANTHROPIC_API_KEY,
       undefined, // no model map
-      { quiet: true }
+      { quiet: true, hostMode: "mcp" }
     );
     proxyInstance = proxy;
     return proxy;
@@ -320,11 +352,16 @@ export function parseAnthropicSse(raw: string): {
  * except on the Messages API, which requires one and gets the catalog's
  * `maxOutputTokens`. No model limit is pinned here
  * (ai-docs/architecture/wire.md "Output limit").
+ *
+ * `effort` goes out as `output_config.effort`, the field Claude Code itself sends,
+ * so step 5w maps it onto the connection's published levels as it does for Claude
+ * Code's own request.
  */
 export async function runPromptViaProxy(
   model: string,
   prompt: string,
-  systemPrompt?: string
+  systemPrompt?: string,
+  effort?: EffortLevel
 ): Promise<RunPromptResult> {
   const proxy = await getProxy();
 
@@ -336,6 +373,9 @@ export async function runPromptViaProxy(
   };
   if (systemPrompt) {
     body.system = systemPrompt;
+  }
+  if (effort) {
+    body.output_config = { effort };
   }
 
   const response = await fetch(`${proxy.url}/v1/messages`, {
@@ -367,17 +407,21 @@ export async function runPromptViaProxy(
  * caller's credential and an MCP call has none. Every other model, including the
  * explicit `anthropic@claude-*` (metered), goes through the in-process proxy. The
  * ORIGINAL model string is passed on; claudish's CLI owns alias normalisation.
+ *
+ * `effort` reaches only the proxy path: on the print path Claude Code sets the
+ * effort of its own Claude model.
  */
 export async function runPrompt(
   model: string,
   prompt: string,
   systemPrompt?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  effort?: EffortLevel
 ): Promise<RunPromptResult> {
   if (nativeRouteFor(model) !== null) {
     return runPromptViaClaudeCode(model, prompt, systemPrompt, { signal });
   }
-  return runPromptViaProxy(model, prompt, systemPrompt);
+  return runPromptViaProxy(model, prompt, systemPrompt, effort);
 }
 
 /** `run_prompt`'s success text: the answer, then a footer of token and auth lines. */
@@ -468,52 +512,14 @@ export const NEXT_STEP: Record<FailureReason, string> = {
   refused: "the model refused — rephrase or drop the model",
   empty_output: "retry once; if it repeats, drop the model",
   shape_mismatch:
-    "the answer (assistant text after the task was read) did not match. Every assistant " +
-    "message of the turn was read from the transcript, so nothing was lost in transit — " +
-    "the model did not produce it. Re-prompt with the required format restated; do NOT " +
-    "count this slot as a vote",
+    "neither the reply (assistant text after the task was read) nor any file the slot wrote " +
+    "with Write matched — the model did not produce it. Re-prompt with the required format " +
+    "restated; do NOT count this slot as a vote",
 };
 
-/**
- * The Details cell of a preflight "no route" row: the reason, then EVERY line
- * of the plan's hint — for a missing credential that is the same login
- * instruction `--probe` prints. Without it the row read only `No credentials
- * configured for "meta-muse-code".`, which an agent cannot act on.
- *
- * Hints come in two shapes. Most are one remedy sentence (explicit-not-served,
- * catalog-unreadable, …), kept whole. `buildCredentialHint`'s is a header
- * (`No credentials found for "<model>". Options:`) and one line per option.
- * Only a line that REPEATS the reason is dropped, and that header is one: it
- * restates the reason's "no credentials" before the options.
- *
- * One table cell, so the kept lines are joined with ` · ` (a space after a
- * line ending in `:`), whitespace runs collapse, and a `|` is escaped.
- */
-export function noRouteCell(reason: string, hint?: string): string {
-  const flat = (s: string) => s.replace(/\s+/g, " ").trim();
-  const lines = (hint ?? "")
-    .split("\n")
-    .map(flat)
-    .filter((line) => line && !repeatsNoRouteReason(line, flat(reason)));
-  // A line ending in ":" introduces the next, so it joins with a space.
-  const joined = lines.reduce(
-    (acc, line, i) => (i === 0 ? line : `${acc}${lines[i - 1].endsWith(":") ? " " : " · "}${line}`),
-    ""
-  );
-  const cell = joined ? `${reason} ${joined}` : reason;
-  return cell.replace(/\|/g, "\\|");
-}
-
-/** A hint line that restates the reason: the same text, or the credential hint's header. */
-function repeatsNoRouteReason(line: string, reason: string): boolean {
-  if (line === reason) return true;
-  return (
-    // "No credentials configured for …" and "No credentialed providers in …".
-    reason.startsWith("No credential") &&
-    line.startsWith("No credentials found for ") &&
-    line.endsWith("Options:")
-  );
-}
+// The preflight "no route" cell moved to `providers/preflight-chain.ts` with the
+// rest of the preflight report; re-exported for existing importers.
+export { noRouteCell } from "./providers/preflight-chain.js";
 
 /** `18864` → `18.4KB`. */
 function fmtSize(n: number): string {
@@ -541,6 +547,430 @@ function fmtSize(n: number): string {
  * Self-delimiting because MCP `resource_link` blocks arrive flattened into the
  * text stream with no separator — a consumer must be able to see where this ends.
  */
+/**
+ * The MCP `effort` argument: undefined when absent, else a canonical level.
+ * Throws a message naming the levels on anything else.
+ */
+export function effortArg(value: unknown): EffortLevel | undefined {
+  if (value === undefined || value === null || value === "" || value === KEEP_EFFORT) {
+    return undefined;
+  }
+  if (isEffortLevel(value)) return value;
+  throw new Error(
+    `Invalid 'effort': ${JSON.stringify(value)}. Expected one of ${EFFORT_LEVELS.join(", ")} ` +
+      `or "${KEEP_EFFORT}" (list_models shows the recommended level per model and task type).`
+  );
+}
+
+/** The `effort` value that keeps Claude Code's own level, answering the clarification. */
+export const KEEP_EFFORT = "default";
+
+/**
+ * When a caller sent no effort, the recommended levels of the models that have
+ * any, by task type: `{model: {taskType: level}}`, keyed as the caller wrote the
+ * model. Undefined when none has a row, so a call with nothing to recommend is
+ * never stopped. A native Claude name is skipped: it ignores the effort.
+ */
+export function effortClarification(
+  specs: readonly string[],
+  efforts:
+    | Readonly<Record<string, Readonly<Record<string, { effort: string }>>>>
+    | undefined = latestEffortRecommendations()?.efforts
+): Record<string, Record<string, string>> | undefined {
+  if (!efforts) return undefined;
+  const out: Record<string, Record<string, string>> = {};
+  for (const spec of specs) {
+    if (nativeRouteFor(spec) !== null) continue;
+    const row = efforts[parseModelSpec(spec).model];
+    if (!row) continue;
+    out[spec] = Object.fromEntries(Object.entries(row).map(([task, rec]) => [task, rec.effort]));
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * The answer that stops a call made with no effort: the caller knows its task,
+ * so it picks the column and calls again. Starts nothing.
+ */
+function needsEffortResult(
+  recommended: Record<string, Record<string, string>>,
+  how: string
+): { content: Array<{ type: "text"; text: string }>; isError: true } {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text:
+          `needs_effort: nothing was started. Map your task to one task type and call again ${how}.\n` +
+          `Recommended levels: ${JSON.stringify(recommended, null, 2)}`,
+      },
+    ],
+    isError: true,
+  };
+}
+
+/**
+ * The MCP `team` `efforts` argument: one canonical level per model, keyed by a
+ * string of `models` exactly. Undefined when absent; throws on a key that is
+ * not in `models` or a value that is not a level, so a typo never runs a slot
+ * at an effort the caller did not choose.
+ */
+export function modelEffortsArg(
+  value: unknown,
+  models: readonly string[]
+): Record<string, EffortLevel> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`Invalid 'efforts': expected an object like {"<model>": "<level>"}.`);
+  }
+  const out: Record<string, EffortLevel> = {};
+  for (const [model, level] of Object.entries(value)) {
+    if (!models.includes(model)) {
+      throw new Error(
+        `Invalid 'efforts': ${JSON.stringify(model)} is not one of 'models' ` +
+          `(${models.join(", ")}). Keys must match a 'models' entry exactly.`
+      );
+    }
+    if (!isEffortLevel(level)) {
+      throw new Error(
+        `Invalid 'efforts' for ${model}: ${JSON.stringify(level)}. ` +
+          `Expected one of ${EFFORT_LEVELS.join(", ")}.`
+      );
+    }
+    out[model] = level;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** True when `id` is exactly a canonical model id of the cached cloud models catalog. */
+function isCanonicalCatalogModel(id: string): boolean {
+  return readAllModelsCache()?.entries.some((e) => e.modelId === id) ?? false;
+}
+
+/**
+ * A model spec as claudish routing must see it. The calling agent often writes a
+ * `provider@` the user never asked for (copied from a listing, or guessed), and
+ * that bypasses the user's routing: their providers, preferences and overrides.
+ * So the provider is removed unless the user required it (`required`), and only
+ * where the bare name routes: a single `provider@model` whose model part is a
+ * canonical model id of the cloud models catalog. Markers (`+pro`, `#fast`) stay.
+ * A chain, a local or custom-URL provider, legacy syntax or a wire id the catalog
+ * does not know as a model id (`kc@k3`) is returned unchanged.
+ */
+export function stripUnrequestedProvider(
+  spec: string,
+  required: boolean,
+  isCatalogModel: (id: string) => boolean = isCanonicalCatalogModel
+): string {
+  if (required || parseModelChain(spec).length !== 1) return spec;
+  const parsed = parseModelSpec(spec);
+  if (!parsed.isExplicitProvider || parsed.isLegacySyntax) return spec;
+  // Only a built-in claudish provider: a user's custom endpoint (`corp-proxy@gpt-4o`)
+  // or an explicit metered `anthropic@claude-*` names a vendor and a bill the
+  // bare name would not reach.
+  const builtin = BUILTIN_PROVIDERS.find((p) => p.name === parsed.provider);
+  if (!builtin || builtin.isLocal || isLocalProviderName(parsed.provider)) return spec;
+  if (!isCatalogModel(parsed.model)) return spec;
+  return spec.slice(spec.indexOf("@") + 1);
+}
+
+/**
+ * The MCP `team` `user_required_provider` (or `user_required_model`, by `name`)
+ * argument: the specs, exactly as in `models` or `judges`, whose provider (or
+ * model) the user named. Throws on anything else.
+ */
+export function userRequiredProvidersArg(
+  value: unknown,
+  specs: readonly string[],
+  name = "user_required_provider"
+): ReadonlySet<string> {
+  if (value === undefined || value === null) return new Set();
+  if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) {
+    throw new Error(`Invalid '${name}': expected an array of model specs.`);
+  }
+  for (const spec of value as string[]) {
+    if (!specs.includes(spec)) {
+      throw new Error(
+        `Invalid '${name}': ${JSON.stringify(spec)} is not one of the ` +
+          `models (${specs.join(", ")}). Entries must match a 'models' or 'judges' entry exactly.`
+      );
+    }
+  }
+  return new Set(value as string[]);
+}
+
+/** One `{from, to}` per spec whose provider was removed, for the tool's answer and the log. */
+export function strippedProviders(
+  specs: readonly string[],
+  required: ReadonlySet<string>,
+  isCatalogModel?: (id: string) => boolean
+): { specs: string[]; stripped: Array<{ from: string; to: string }> } {
+  const proposed = specs.map((from) =>
+    stripUnrequestedProvider(from, required.has(from), isCatalogModel)
+  );
+  // Two different specs that would strip to one name (`or@kimi-k3`, `kc@kimi-k3`)
+  // are a provider comparison: both keep their provider, so neither slot loses
+  // its route or its effort to the other.
+  const stripped: Array<{ from: string; to: string }> = [];
+  const out = specs.map((from, i) => {
+    const to = proposed[i];
+    if (to === from) return from;
+    const collides = proposed.some((other, j) => j !== i && other === to && specs[j] !== from);
+    if (collides) return from;
+    stripped.push({ from, to });
+    return to;
+  });
+  if (stripped.length > 0) {
+    log(`[mcp] provider removed: ${stripped.map((x) => `${x.from} -> ${x.to}`).join(", ")}`);
+  }
+  return { specs: out, stripped };
+}
+
+/** The note a tool answer carries when it removed a provider. */
+function strippedNote(stripped: ReadonlyArray<{ from: string; to: string }>): string | undefined {
+  if (stripped.length === 0) return undefined;
+  return (
+    `Provider removed so claudish routing decides: ${stripped.map((x) => `${x.from} -> ${x.to}`).join(", ")}. ` +
+    "Pass 'user_required_provider' only when the user named the provider."
+  );
+}
+
+/** What {@link modelChoiceProblems} reads about a bare name; a seam for tests. */
+export interface ModelChoiceFacts {
+  /** The recommended list. Null when none is on disk: then nothing is refused. */
+  recommended: readonly RecommendedModelEntry[] | null;
+  /** A user routing rule matches the name: the user's own routing decides it. */
+  userRule: (model: string) => boolean;
+  /** The cloud models catalog has the name as a model id or alias. */
+  inCatalog: (model: string) => boolean;
+  /** A dynamic subscription claims the name (`swe-1.7` on Devin): the account decides it. */
+  namespaceClaim: (model: string) => boolean;
+  /**
+   * The canonical id the catalog resolves the name to: `MiniMax-M3`, the alias
+   * `k3` or the route variant `gemini-4-argon-high` name a recommended model.
+   * Absent: the name itself.
+   */
+  canonicalId?: (model: string) => string | undefined;
+  /**
+   * A name the catalog lacks may still route: the user's `defaultProvider` is a
+   * provider of their choosing (LiteLLM, a custom endpoint), project rules live
+   * in a `work_dir` this server cannot read, or no catalog is readable (routing
+   * then refuses on its own). Absent: false.
+   */
+  catalogMissAllowed?: (model: string) => boolean;
+}
+
+function liveModelChoiceFacts(opts: { projectRulesReadable?: boolean } = {}): ModelChoiceFacts {
+  const recommended = readLastRecommendedModels()?.models ?? null;
+  if (!recommended || recommended.length === 0) {
+    log("[mcp] model check skipped: no recommended models list on disk");
+  }
+  let rules: ReturnType<typeof loadRoutingRules> | undefined;
+  return {
+    recommended: recommended && recommended.length > 0 ? recommended : null,
+    userRule: (model) => {
+      rules ??= loadRoutingRules();
+      return matchRoutingRuleKey(model, rules) !== null;
+    },
+    inCatalog: (model) => !gatherRouteCandidates(model).catalogMiss,
+    namespaceClaim: (model) => gatherRouteCandidates(model).candidates.length > 0,
+    canonicalId: (model) => catalogModelId(model),
+    catalogMissAllowed: (model) => {
+      if (opts.projectRulesReadable === false) return true;
+      if (!gatherRouteCandidates(model).catalogReadable) return true;
+      const fallback = effectiveDefaultProvider();
+      return fallback !== "" && fallback !== DEFAULT_FALLBACK_PROVIDER;
+    },
+  };
+}
+
+/** A model the caller sent that nothing was started for, and the recommended ids that match it. */
+export interface ModelChoiceProblem {
+  /** As the caller wrote it. */
+  spec: string;
+  kind: "unknown_model" | "not_recommended";
+  /** Recommended ids of the same family or vendor, newest first. */
+  matching: string[];
+}
+
+/**
+ * The first run of letters of an id, lowercased: `gpt` for `gpt-6.1-sol`,
+ * `qwen` for `qwen3.8-max`. Two ids with the same one are one family.
+ */
+function familyOf(id: string): string {
+  return /^[a-z]+/i.exec(id)?.[0].toLowerCase() ?? id.toLowerCase();
+}
+
+/** Why one spec may not start unasked, with its model part; undefined when it may. */
+function bareNameVerdict(
+  spec: string,
+  recommendedIds: ReadonlySet<string>,
+  facts: ModelChoiceFacts
+): { kind: ModelChoiceProblem["kind"]; model: string } | undefined {
+  if (parseModelChain(spec).length !== 1 || nativeRouteFor(spec) !== null) return undefined;
+  const parsed = parseModelSpec(spec);
+  if (parsed.isExplicitProvider || parsed.isLegacySyntax) return undefined;
+  const model = parsed.model;
+  if (recommendedIds.has(model) || facts.userRule(model)) return undefined;
+  const canonical = facts.canonicalId?.(model);
+  if (canonical !== undefined && recommendedIds.has(canonical)) return undefined;
+  if (facts.inCatalog(model)) return { kind: "not_recommended", model };
+  if (facts.namespaceClaim(model) || facts.catalogMissAllowed?.(model)) return undefined;
+  return { kind: "unknown_model", model };
+}
+
+/**
+ * The bare names a calling agent sent that are not a model it may start
+ * unasked: a name that is no model at all (`gpt`, `minimax`), or a catalog
+ * model the recommended list does not hold (`gpt-5`, guessed from memory).
+ * `pairs` holds each spec as the caller wrote it and as it will run (provider
+ * removed). Never refused: a model the user named (`required`), an explicit
+ * `provider@`, a chain, a native Claude name, a name a user routing rule or a
+ * namespace claim routes, and anything at all when no recommended list exists.
+ */
+export function modelChoiceProblems(
+  pairs: ReadonlyArray<{ given: string; spec: string }>,
+  required: ReadonlySet<string>,
+  facts: ModelChoiceFacts = liveModelChoiceFacts()
+): ModelChoiceProblem[] {
+  const recommended = facts.recommended;
+  if (!recommended) return [];
+  const ids = new Set(recommended.map((m) => m.id));
+  const problems: ModelChoiceProblem[] = [];
+  for (const { given, spec } of pairs) {
+    if (required.has(given)) continue;
+    const verdict = bareNameVerdict(spec, ids, facts);
+    if (!verdict) continue;
+    const { kind, model } = verdict;
+    const family = familyOf(model);
+    const matching = [
+      ...new Set(
+        recommended
+          .filter(
+            (m) => familyOf(m.id) === family || m.provider.toLowerCase() === model.toLowerCase()
+          )
+          .sort(compareByReleaseDateDesc)
+          .map((m) => m.id)
+      ),
+    ];
+    problems.push({ spec: given, kind, matching });
+  }
+  if (problems.length > 0) {
+    log(`[mcp] model check: ${problems.map((p) => `${p.spec} ${p.kind}`).join(", ")}`);
+  }
+  return problems;
+}
+
+/** The recommended list as a tool answer shows it: one row per id, its tiers joined. */
+function recommendedChoices(
+  recommended: readonly RecommendedModelEntry[]
+): Array<{ id: string; vendor: string; tiers: string[]; released?: string }> {
+  const byId = new Map<
+    string,
+    { id: string; vendor: string; tiers: string[]; released?: string }
+  >();
+  for (const m of recommended) {
+    const row = byId.get(m.id);
+    if (row) {
+      row.tiers.push(m.recommendationTier);
+      continue;
+    }
+    byId.set(m.id, {
+      id: m.id,
+      vendor: m.provider,
+      tiers: [m.recommendationTier],
+      ...(m.releaseDate ? { released: m.releaseDate } : {}),
+    });
+  }
+  return [...byId.values()];
+}
+
+/**
+ * The recommended models a `search_models` query names, newest first: an id
+ * containing a query word, of a query word's family, or of a vendor the query
+ * names. Run13: the agent took `gpt-5.5` from the OpenRouter listing, which
+ * the model check then refused.
+ */
+export function recommendedSearchMatches(
+  query: string,
+  recommended: readonly RecommendedModelEntry[]
+): Array<{ id: string; vendor: string; tiers: string[]; released?: string }> {
+  const words = query
+    .toLowerCase()
+    .split(/[\s,/]+/)
+    .filter((w) => w.length >= 2);
+  if (words.length === 0) return [];
+  const hits = recommended.filter((m) => {
+    const id = m.id.toLowerCase();
+    return words.some(
+      (w) => id.includes(w) || familyOf(m.id) === familyOf(w) || m.provider.toLowerCase() === w
+    );
+  });
+  return recommendedChoices([...hits].sort(compareByReleaseDateDesc));
+}
+
+/**
+ * The answer that stops a call naming a model the agent should not start
+ * unasked. The agent knows the task and what the user asked for, so it picks
+ * from the recommended list and calls again. Starts nothing.
+ */
+function modelChoiceResult(
+  problems: readonly ModelChoiceProblem[],
+  recommended: readonly RecommendedModelEntry[],
+  how: string
+): { content: Array<{ type: "text"; text: string }>; isError: true } {
+  const unknown = problems.filter((p) => p.kind === "unknown_model");
+  const old = problems.filter((p) => p.kind === "not_recommended");
+  const lines = [
+    `${unknown.length > 0 ? "unknown_model" : "not_recommended"}: nothing was started.`,
+  ];
+  if (unknown.length > 0) {
+    lines.push(
+      `Not a model id: ${unknown.map((p) => JSON.stringify(p.spec)).join(", ")}. ` +
+        "Pick the recommended model that best fits the task (for a family name, the newest " +
+        "of the matching ids) and call again with its id."
+    );
+  }
+  if (old.length > 0) {
+    lines.push(
+      `Not in the recommended list: ${old.map((p) => JSON.stringify(p.spec)).join(", ")}. ` +
+        "Re-evaluate the choice against the recommended models below and call again with one " +
+        `of them. If the user named this exact model, call again ${how}.`
+    );
+  }
+  const matching = Object.fromEntries(problems.map((p) => [p.spec, p.matching]));
+  lines.push(`Matching recommended ids: ${JSON.stringify(matching, null, 2)}`);
+  // run13: an agent retried with an effort it made up, so needs_effort never
+  // answered and the table's level never reached it. The rows go with the ids.
+  const efforts = effortClarification([...new Set(problems.flatMap((p) => p.matching))]);
+  if (efforts) {
+    lines.push(
+      "Recommended effort for those ids, by task type (pass your task's level with the model " +
+        `you pick): ${JSON.stringify(efforts, null, 2)}`
+    );
+  }
+  lines.push(`Recommended models: ${JSON.stringify(recommendedChoices(recommended), null, 2)}`);
+  return { content: [{ type: "text" as const, text: lines.join("\n") }], isError: true };
+}
+
+/** The model-check answer for a call, or undefined when every model may start. */
+function modelChoiceStop(
+  pairs: ReadonlyArray<{ given: string; spec: string }>,
+  required: ReadonlySet<string>,
+  how: string,
+  opts: { projectRulesReadable?: boolean } = {}
+): ReturnType<typeof modelChoiceResult> | undefined {
+  const facts = liveModelChoiceFacts(opts);
+  const problems = modelChoiceProblems(pairs, required, facts);
+  if (problems.length === 0 || !facts.recommended) return undefined;
+  return modelChoiceResult(problems, facts.recommended, how);
+}
+
+/** The schema text of the boolean `user_required_model` (run_prompt, create_session). */
+const USER_REQUIRED_MODEL_DESCRIPTION =
+  "True only when the USER named this exact model: it then runs even when it is not in the " +
+  "recommended list. Never set it for a model you chose yourself.";
+
 /**
  * Build the flag list handed to every child Claude Code process.
  *
@@ -750,6 +1180,29 @@ export function formatTeamResult(status: TeamStatus, sessionPath: string): strin
 
 type ToolAnswer = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
 
+/**
+ * `allowance_status`'s answer: `allowance: null` with a reason when no Codex
+ * account is configured or the report cannot be built. An unreadable account
+ * list is not "no pool": the report reads the ledger, so it is tried anyway.
+ */
+async function allowanceStatus(horizonMs: number): Promise<AllowanceStatusAnswer> {
+  const meta = contractMeta();
+  const { getAccountRegistry } = await import("./auth/accounts/registry.js");
+  try {
+    if (!getAccountRegistry().hasConfiguredAccounts("openai-codex"))
+      return { ...meta, allowance: null, reason: "no account pool is configured for openai-codex" };
+  } catch {
+    /* presence unknown: let the report decide */
+  }
+  try {
+    const { getAllowanceService } = await import("./auth/accounts/allowance-service.js");
+    return { ...meta, allowance: await getAllowanceService().report("openai-codex", horizonMs) };
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    return { ...meta, allowance: null, reason: `the allowance report failed: ${message}` };
+  }
+}
+
 function contractAnswer(value: unknown): ToolAnswer {
   return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }] };
 }
@@ -781,6 +1234,18 @@ function optionalString(raw: unknown, name: string): string | undefined {
   if (typeof raw !== "string" || !raw)
     throw new ContractErrorException("invalid_args", `'${name}' must be a non-empty string`);
   return raw;
+}
+
+/**
+ * A required string argument such as `session_id`. The client does not enforce
+ * the schema's `required`: `get_diagnostics {}` once reached a path join and
+ * answered `The "paths[1]" property must be of type string, got undefined`.
+ */
+function requiredString(raw: unknown, name: string): string {
+  const value = optionalString(raw, name);
+  if (value === undefined)
+    throw new ContractErrorException("invalid_args", `'${name}' is required`);
+  return value;
 }
 
 /** A boolean argument: absent → false; anything but a JSON boolean is the caller's error. */
@@ -832,7 +1297,13 @@ export function teamStatusAnswer(path: string, runId?: string): Record<string, u
   let status: TeamStatus;
   try {
     status = getStatus(path);
-  } catch {
+  } catch (err) {
+    // An absent status.json is normal before a run starts; a corrupt one is not.
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      log(
+        `[team] unreadable status.json at ${path}: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
     if (row) return { ...contractMeta(), run: row };
     throw new ContractErrorException(
       "unknown_run",
@@ -949,13 +1420,31 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         model: {
           type: "string",
           description:
-            "Model name or model spec. A bare name auto-routes to the best provider; " +
-            "'provider@model' pins the provider (e.g. 'google@gemini-4-argon', " +
-            "'or@x-ai/grok-4.7'). A bare Claude name (claude-*, opus, sonnet, haiku) runs on " +
-            "Claude Code's own login.",
+            "Model name. Pass the bare name (e.g. 'gemini-4-argon'): claudish routing picks " +
+            "the provider from the user's setup. A 'provider@' on a catalog model is removed " +
+            "unless 'user_required_provider' is true. A bare Claude name (claude-*, opus, " +
+            "sonnet, haiku) runs on Claude Code's own login.",
         },
+        user_required_provider: {
+          type: "boolean",
+          description:
+            "True only when the USER named the provider ('use OpenRouter for it'): the " +
+            "'provider@model' spec is then sent as given.",
+        },
+        user_required_model: { type: "boolean", description: USER_REQUIRED_MODEL_DESCRIPTION },
         prompt: { type: "string", description: "The prompt to send to the model" },
         system_prompt: { type: "string", description: "Optional system prompt" },
+        effort: {
+          type: "string",
+          enum: [...EFFORT_LEVELS, KEEP_EFFORT],
+          description:
+            "Reasoning effort for this request. Take it from list_models' " +
+            "'Recommended effort by task type' table: your task's column, this model's row. " +
+            "Omitted for a model that has a row, the call starts nothing and answers " +
+            `'needs_effort' with that row; "${KEEP_EFFORT}" keeps Claude Code's own level. ` +
+            "Mapped onto the levels the model's connection publishes. Ignored for a bare " +
+            "Claude name.",
+        },
       },
       required: ["model", "prompt"],
     },
@@ -965,13 +1454,36 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
     heartbeat: true,
     handler: async (args, ctx) => {
       try {
+        const { specs, stripped } = strippedProviders(
+          [args.model as string],
+          new Set(args.user_required_provider === true ? [args.model as string] : [])
+        );
+        const choice = modelChoiceStop(
+          [{ given: args.model as string, spec: specs[0] }],
+          new Set(args.user_required_model === true ? [args.model as string] : []),
+          "with user_required_model: true"
+        );
+        if (choice) return choice;
+        // Keyed as the caller wrote the model, like team's 'efforts' keys.
+        const recommended =
+          args.effort === undefined ? effortClarification([args.model as string]) : undefined;
+        if (recommended) {
+          return needsEffortResult(
+            recommended,
+            `with effort: "<level>" (effort: "${KEEP_EFFORT}" keeps Claude Code's own)`
+          );
+        }
         const result = await runPrompt(
-          args.model as string,
+          specs[0],
           args.prompt as string,
           args.system_prompt as string | undefined,
-          ctx.signal
+          ctx.signal,
+          effortArg(args.effort)
         );
-        return { content: [{ type: "text" as const, text: formatRunPromptResult(result) }] };
+        const text = [strippedNote(stripped), formatRunPromptResult(result)]
+          .filter(Boolean)
+          .join("\n\n");
+        return { content: [{ type: "text" as const, text }] };
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
         return {
@@ -992,42 +1504,47 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
 
   tools.push({
     name: "list_models",
-    description: "List recommended models for coding tasks",
+    description:
+      "List recommended models for coding tasks, and the catalog's recommended reasoning " +
+      "effort per model and task type (pass it as team 'efforts' or create_session / " +
+      "run_prompt 'effort')",
     inputSchema: { type: "object" },
     group: "low-level",
     handler: async () => {
-      let doc: RecommendedModelsDoc;
+      // A failed fetch falls back to the list last written to disk, of any
+      // generation, and says so; the reason goes to the log, never to stdout.
+      let doc: RecommendedModelsDoc | null = null;
+      let note = "";
       try {
         doc = await getRecommendedModels();
-      } catch {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: "No recommended models found. Try search_models instead.",
-            },
-          ],
-        };
+        if (!doc.models || doc.models.length === 0) {
+          log("[mcp] list_models: the recommended list is empty");
+          doc = null;
+        }
+      } catch (err) {
+        log(`[mcp] list_models: ${err instanceof Error ? err.message : String(err)}`);
       }
-      if (!doc.models || doc.models.length === 0) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: "No recommended models found. Try search_models instead.",
-            },
-          ],
-        };
+      if (!doc) {
+        doc = readLastRecommendedModels();
+        if (doc) {
+          note =
+            "_The live catalog could not be read; this list is from generation " +
+            `${doc.generationId ?? "unknown"}, the last one this machine stored._`;
+          log(
+            `[mcp] list_models: answered from stored generation ${doc.generationId ?? "unknown"}`
+          );
+        }
       }
 
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: renderRecommendedMarkdown(doc, nativeShortcutForVendor),
-          },
-        ],
-      };
+      // getRecommendedModels wrote the sidecar on a fetch; an older one still
+      // shows the last generation this machine read.
+      const efforts = latestEffortRecommendations();
+      const effortTable = efforts ? renderEffortTableMarkdown(efforts.efforts) : "";
+      const listing = doc
+        ? renderRecommendedMarkdown(doc)
+        : "No recommended models found. Try search_models instead.";
+      const text = [note, listing, effortTable].filter(Boolean).join("\n\n");
+      return { content: [{ type: "text" as const, text }] };
     },
   });
 
@@ -1088,6 +1605,26 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
       // name is unroutable — and that inference is exactly what sends callers
       // to a metered route. Always report what the catalog knows alongside it.
       const catalogMatches = searchCatalogModels(query, Math.max(maxResults, 5));
+      // What to pass: only a recommended id. A listing or catalog id outside the
+      // recommended list is refused by team / create_session / run_prompt.
+      const recommendedHits = recommendedSearchMatches(
+        query,
+        readLastRecommendedModels()?.models ?? []
+      );
+      const renderRecommendedSection = (): string => {
+        if (recommendedHits.length === 0) return "";
+        let s = "## Recommended models (pass one of these)\n\n";
+        s += "| Bare name | Vendor | Tiers | Released |\n";
+        s += "|-----------|--------|-------|----------|\n";
+        for (const m of recommendedHits) {
+          s += `| ${m.id} | ${m.vendor} | ${m.tiers.join(", ")} | ${m.released ?? "-"} |\n`;
+        }
+        return `${s}\n`;
+      };
+      const useWith = (): string =>
+        recommendedHits.length > 0
+          ? `\nUse with: run_prompt(model="${recommendedHits[0].id}", prompt="your prompt")`
+          : "\nNo recommended model matches this query: call `list_models` for the recommended set.";
       const renderCatalogSection = (): string => {
         if (catalogMatches.length === 0) return "";
         let s = "\n## Catalog names (what claudish routes)\n\n";
@@ -1098,7 +1635,8 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           s += `| ${m.modelId} | ${m.matchedAlias ?? "-"} | ${plans} |\n`;
         }
         s +=
-          "\nPass the **bare name**. Routing puts a subscription ahead of the metered API and " +
+          "\nOnly the recommended models above start without `user_required_model`. " +
+          "Pass the **bare name**. Routing puts a subscription ahead of the metered API and " +
           "rewrites the model to that plan's wire id for you. An aggregator-qualified id " +
           "(`moonshotai/...`, `accounts/fireworks/...`) pins that aggregator and bills per token.\n";
         return s;
@@ -1106,6 +1644,10 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
 
       if (results.length === 0) {
         const catalog = renderCatalogSection();
+        if (recommendedHits.length > 0) {
+          const text = `No OpenRouter listing matches "${query}".\n\n${renderRecommendedSection()}${catalog}${useWith()}`;
+          return { content: [{ type: "text" as const, text }] };
+        }
         const text = catalog
           ? `No OpenRouter listing matches "${query}", but claudish's catalog knows these:\n${catalog}`
           : `No models found matching "${query}".\n\n` +
@@ -1115,6 +1657,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         return { content: [{ type: "text" as const, text }] };
       }
       let output = `# Search Results for "${query}"\n\n`;
+      output += renderRecommendedSection();
       output += "## OpenRouter listing\n\n";
       output += "| Model | Provider | Pricing | Context |\n";
       output += "|-------|----------|---------|----------|\n";
@@ -1131,12 +1674,10 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         output += `| ${model.id} | ${provider} | ${pricing} | ${context} |\n`;
       }
       output += renderCatalogSection();
-      // Suggest the BARE catalog name, never the top aggregator id. The old
-      // footer recommended whatever the listing ranked first — for "kimi" that
-      // was `accounts/fireworks/routers/kimi-k3-fast`, a metered address, so
-      // the tool's own advice routed users off their subscription.
-      const suggested = catalogMatches[0]?.modelId ?? results[0].model.id;
-      output += `\nUse with: run_prompt(model="${suggested}", prompt="your prompt")`;
+      // Suggest a recommended bare name, never the top aggregator id (for "kimi"
+      // that was `accounts/fireworks/routers/kimi-k3-fast`, a metered address)
+      // nor a catalog id outside the recommended list (run13: `gpt-5.5`).
+      output += useWith();
       return { content: [{ type: "text" as const, text: output }] };
     },
   });
@@ -1252,7 +1793,9 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         },
         timeout_ms: {
           type: "number",
-          description: "Per-model probe timeout in ms (default 20000).",
+          description:
+            "Probe timeout in ms PER HOP (default 20000). A model whose first hop fails is " +
+            "probed down its routing chain until a hop serves, so it can take hops × this.",
         },
       },
       required: ["models"],
@@ -1292,141 +1835,38 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
       // Sync, latched, config-only. Free after the first call.
       ensureEndpointsRegistered();
 
-      const rows: string[] = [];
-      const readyModels: string[] = [];
-      const failedModels: string[] = [];
-      const nativeModels: string[] = [];
-      let subCount = 0;
-      let meteredCount = 0;
+      // Each model is judged by its ROUTING CHAIN (`preflight-chain.ts`): kept hops
+      // in chain order, each probed until one serves, a failed hop followed by the
+      // runtime's own advance/stop rule. A native Claude name is never probed (the
+      // native handler forwards the inbound Claude Code header, which this process
+      // does not have), and counts as neither ready nor failed. `timeout_ms` is per
+      // hop. Metered hops are probed too: the runtime would use them.
+      const probe = proxy
+        ? (target: ProbeTarget) =>
+            probeLink(
+              proxy.url,
+              // A kept hop passed the credential filter, so a miss here would be a
+              // routing bug, not a missing key.
+              { provider: target.provider, modelSpec: target.probeSpec, hasCredentials: true },
+              timeoutMs
+            )
+        : null;
 
+      const results: PreflightModelResult[] = [];
       for (const model of models) {
         ctx.reportProgress(`preflight: ${model}`);
-
-        // A bare Claude name never reaches route(): the proxy serves it on the
-        // harness's own auth and checks for that BEFORE routing. route() cannot
-        // see that path — `native-anthropic` has no credential store, so its
-        // filter drops it and the chain degrades to OpenRouter — and preflight
-        // was reporting subscription models as "no route" / "metered".
-        const native = nativeRouteFor(model);
-        if (native) {
-          // Deliberately NOT probed. The native handler authenticates by forwarding
-          // the INBOUND request's Claude Code header (native-handler.ts) and only
-          // falls back to ANTHROPIC_API_KEY. A synthetic probe from this process
-          // carries neither, so it fails "x-api-key header is required" for a
-          // healthy model and a typo alike — measured on the built bundle. That
-          // result is noise, and reporting it drove the very "drop your own
-          // model" advice this guard exists to stop. Counted in its own bucket,
-          // neither ready nor failed: the proxy will serve it on the session's
-          // auth, and that is all this process can say.
-          nativeModels.push(model);
-          rows.push(
-            `| \`${model}\` | ${native.displayName} | native | ${NATIVE_NOT_PROBED} | \`${native.modelSpec}\` |`
-          );
-          continue;
-        }
-
-        let plan: Awaited<ReturnType<typeof route>>;
-        try {
-          plan = await route(model);
-        } catch (err) {
-          failedModels.push(model);
-          rows.push(
-            `| \`${model}\` | — | — | ❌ route error | ${err instanceof Error ? err.message : String(err)} |`
-          );
-          continue;
-        }
-
-        if (plan.kind === "no-route") {
-          // No credentialed provider can serve this at all. Reported as a FAILURE
-          // rather than omitted, because "none of your credentials reaches this model" is the
-          // single most useful thing to learn before the run rather than during it.
-          failedModels.push(model);
-          rows.push(
-            `| \`${model}\` | — | — | ❌ no route | ${noRouteCell(plan.reason, plan.hint)} |`
-          );
-          continue;
-        }
-
-        const primary = plan.primary;
-        // Billing mode is a property of the PROVIDER, not the model — the same
-        // model can be flat-rate through a plan and metered through a vendor API,
-        // and which one a bare name lands on is exactly what a caller cannot see.
-        const billing = isLocalProviderName(primary.provider)
-          ? "local"
-          : isSubscriptionProvider(primary.provider)
-            ? "SUB"
-            : "metered";
-        if (billing === "SUB") subCount++;
-        else if (billing === "metered") meteredCount++;
-
-        let status = "not probed";
-        let ok = true;
-        if (proxy) {
-          try {
-            const result = await probeLink(
-              proxy.url,
-              {
-                provider: primary.provider,
-                // route() already credential-filtered, so a miss here would be a
-                // routing bug, not a missing key.
-                modelSpec: primary.modelSpec,
-                hasCredentials: true,
-              },
-              timeoutMs
-            );
-            ok = isReadyState(result.state);
-            status = ok
-              ? `✅ ${result.state}`
-              : `❌ ${result.state}${result.errorMessage ? ` — ${result.errorMessage}` : ""}`;
-          } catch (err) {
-            ok = false;
-            status = `❌ probe error — ${err instanceof Error ? err.message : String(err)}`;
-          }
-        }
-
-        if (ok) readyModels.push(model);
-        else failedModels.push(model);
-
-        const fallbacks = plan.fallbacks.length > 0 ? ` (+${plan.fallbacks.length} fallback)` : "";
-        rows.push(
-          `| \`${model}\` | ${primary.displayName}${fallbacks} | ${billing} | ${status} | \`${primary.modelSpec}\` |`
+        results.push(
+          await preflightModel(model, {
+            probe,
+            // The heartbeat names what it is waiting on.
+            onHop: (hop, total) =>
+              ctx.reportProgress(`preflight: ${model} · hop ${hop.index}/${total}`),
+          })
         );
       }
 
-      const lines = [
-        `# Preflight — ${models.length} model${models.length === 1 ? "" : "s"}`,
-        "",
-        `**Ready: ${readyModels.length}** · **Failed: ${failedModels.length}** · ` +
-          (nativeModels.length > 0 ? `native (not probed): ${nativeModels.length} · ` : "") +
-          `subscription: ${subCount} · metered: ${meteredCount}`,
-        "",
-        "| Model | Provider | Billing | Status | Wire id |",
-        "|---|---|---|---|---|",
-        ...rows,
-      ];
-
-      if (failedModels.length > 0) {
-        lines.push(
-          "",
-          `⚠️ Drop or replace before running: ${failedModels.map((m) => `\`${m}\``).join(", ")}`
-        );
-      }
-      if (meteredCount > 0) {
-        lines.push(
-          "",
-          `💸 ${meteredCount} model${meteredCount === 1 ? "" : "s"} will be billed PER TOKEN. ` +
-            "A bare name can land on a metered provider when the subscription that covers it " +
-            "has no credential configured — name the provider explicitly to pin it."
-        );
-      }
-      if (!doProbe) {
-        lines.push(
-          "",
-          "ℹ️ `probe: false` — routing and billing only. Reachability was NOT checked."
-        );
-      }
-
-      return { content: [{ type: "text" as const, text: lines.join("\n") }] };
+      const text = renderPreflightReport(results, { probed: doProbe });
+      return { content: [{ type: "text" as const, text }] };
     },
   });
 
@@ -1520,10 +1960,39 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
             "so a native reviewer that never produced the required shape is reported " +
             "EMPTY 'shape_mismatch' instead of silently succeeding.",
         },
+        efforts: {
+          type: "object",
+          additionalProperties: { type: "string", enum: [...EFFORT_LEVELS] },
+          description:
+            "Reasoning effort per model for 'run' and 'run-and-judge', e.g. " +
+            '{"gpt-6-luna": "high", "kimi-k3": "max"}. Keys must match a \'models\' ' +
+            "entry exactly. Take each level from list_models' 'Recommended effort by task " +
+            "type' table: your task's column, the model's row. The slot pins that level on " +
+            "every request (claudish --effort-override); a model without an entry keeps " +
+            "Claude Code's own effort. Omitted while a model has a row, nothing starts and " +
+            "the answer is 'needs_effort' with the rows; {} keeps Claude Code's own for all.",
+        },
         judges: {
           type: "array",
           items: { type: "string" },
           description: "Model IDs to use as judges (default: same as runners)",
+        },
+        user_required_provider: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "The 'models' or 'judges' entries whose provider the USER named ('run Kimi on " +
+            "OpenRouter'), exactly as written there. Every other 'provider@' on a catalog " +
+            "model is removed so claudish routing picks the provider from the user's setup; " +
+            "pass bare names unless the user asked for a provider.",
+        },
+        user_required_model: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "The 'models' or 'judges' entries the USER named as exact models, exactly as " +
+            "written there: they run even when not in the recommended list. Never list a " +
+            "model you chose yourself.",
         },
         input_file: {
           type: "string",
@@ -1613,8 +2082,24 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           throw new Error(`Unknown mode: ${mode}`);
         const path = args.path;
         if (typeof path !== "string" || !path) throw new Error(`'path' is required for '${mode}'`);
-        const models = args.models as string[] | undefined;
-        const judges = args.judges as string[] | undefined;
+        const givenModels = args.models as string[] | undefined;
+        const givenJudges = args.judges as string[] | undefined;
+        const requiredProviders = userRequiredProvidersArg(args.user_required_provider, [
+          ...(givenModels ?? []),
+          ...(givenJudges ?? []),
+        ]);
+        const modelStrip = givenModels
+          ? strippedProviders(givenModels, requiredProviders)
+          : undefined;
+        const judgeStrip = givenJudges
+          ? strippedProviders(givenJudges, requiredProviders)
+          : undefined;
+        const models = modelStrip?.specs;
+        const judges = judgeStrip?.specs;
+        const providerNote = strippedNote([
+          ...(modelStrip?.stripped ?? []),
+          ...(judgeStrip?.stripped ?? []),
+        ]);
         // `input_file` is the preferred form: a team prompt is usually a long
         // brief, and inline text is echoed in full in the caller's terminal.
         // Accepting both would silently pick one and discard the other, which is
@@ -1636,10 +2121,22 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
 
         const resolved = validateSessionPath(path);
 
+        // Keys name the models as the caller wrote them; the slots run the stripped specs.
+        const givenEfforts = givenModels ? modelEffortsArg(args.efforts, givenModels) : undefined;
+        const efforts = givenEfforts
+          ? Object.fromEntries(
+              Object.entries(givenEfforts).map(([m, level]) => [
+                models?.[givenModels?.indexOf(m) ?? -1] ?? m,
+                level,
+              ])
+            )
+          : undefined;
+
         const runOpts = {
           requirePattern,
           minOutputBytes,
           claudeFlags: childFlags,
+          efforts,
           onProgress: (u: { phase: "running" | "settled" }) => {
             // A state change is real news, so refresh the client's idle timer at
             // that moment as well as on the periodic tick. Short phase string only:
@@ -1654,6 +2151,40 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           const existing = join(resolved, "input.md");
           return existsSync(existing) ? readFileSync(existing, "utf-8") : undefined;
         };
+
+        const runsModels = mode === "run" || mode === "run-and-judge";
+        const runsJudges = mode === "judge" || mode === "run-and-judge";
+        // No projectRulesReadable here: team children run in this process's cwd
+        // (team-orchestrator.ts) and `path` must lie inside it, so they route by the
+        // same ./.claudish.json this check reads. create_session's work_dir can differ.
+        const choice = modelChoiceStop(
+          [
+            ...(runsModels && givenModels && models
+              ? givenModels.map((given, i) => ({ given, spec: models[i] }))
+              : []),
+            ...(runsJudges && givenJudges && judges
+              ? givenJudges.map((given, i) => ({ given, spec: judges[i] }))
+              : []),
+          ],
+          userRequiredProvidersArg(
+            args.user_required_model,
+            [...(givenModels ?? []), ...(givenJudges ?? [])],
+            "user_required_model"
+          ),
+          'with user_required_model: ["<that entry>"]'
+        );
+        if (choice) return choice;
+
+        if (runsModels && givenModels && args.efforts === undefined) {
+          // Keyed as the caller wrote the models: that is how 'efforts' keys must read.
+          const recommended = effortClarification(givenModels);
+          if (recommended) {
+            return needsEffortResult(
+              recommended,
+              `with efforts: {"<model>": "<level>"} (efforts: {} keeps Claude Code's own for every model)`
+            );
+          }
+        }
 
         switch (mode) {
           case "run": {
@@ -1735,6 +2266,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
                         cancel: `team(mode:"cancel", path:"${p}", slot:"<id>")`,
                         judge: `team(mode:"judge", path:"${p}") once every slot has finished`,
                       },
+                      ...(providerNote ? { provider_note: providerNote } : {}),
                       note:
                         "Every slot has taken its prompt or failed to. Nothing terminates a " +
                         "working slot on a timer: `status` reports each slot's state, " +
@@ -1750,7 +2282,8 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           }
           case "judge": {
             const verdict = await judgeResponses(resolved, { judges, claudeFlags: childFlags });
-            return { content: [{ type: "text" as const, text: JSON.stringify(verdict, null, 2) }] };
+            const out = providerNote ? { ...verdict, provider_note: providerNote } : verdict;
+            return { content: [{ type: "text" as const, text: JSON.stringify(out, null, 2) }] };
           }
           case "run-and-judge": {
             if (!models?.length) throw new Error("'models' is required for 'run-and-judge' mode");
@@ -1770,7 +2303,16 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
               content: [
                 {
                   type: "text" as const,
-                  text: JSON.stringify({ ...verdict, run_id: handle.runId, run }, null, 2),
+                  text: JSON.stringify(
+                    {
+                      ...verdict,
+                      run_id: handle.runId,
+                      run,
+                      ...(providerNote ? { provider_note: providerNote } : {}),
+                    },
+                    null,
+                    2
+                  ),
                 },
               ],
             };
@@ -1942,6 +2484,51 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
     },
   });
 
+  // The allowance band's source (allowance architecture §3.4): the same
+  // `report()` as `claudish account forecast --json`, wrapped in the mod
+  // contract's meta. Read-only, and model-visible: no project, and session
+  // ids cut to 8 characters by the report itself.
+  tools.push({
+    name: "allowance_status",
+    description:
+      "Report the local Codex account pool's allowance: {contract_version, capabilities, " +
+      "allowance, reason?}. `allowance` is the claudish.allowance.v1 report of THIS machine's " +
+      "claudish sessions (accounts, remaining capacity, burn rate, projected gaps with remedies, " +
+      "trajectory, per-session shares), or null with a `reason` when there is no account pool. " +
+      "Read-only; it sends nothing to any vendor.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: {
+          type: "string",
+          enum: ["codex"],
+          description: "The account pool to report (default and only value: codex)",
+        },
+        horizon_hours: {
+          type: "number",
+          description: "Forecast horizon in hours, 1–168 (default: 168)",
+        },
+      },
+    },
+    group: "agentic",
+    handler: async (args) => {
+      try {
+        const provider = optionalString(args.provider, "provider");
+        if (provider !== undefined && provider !== "codex")
+          throw new ContractErrorException("invalid_args", "'provider' must be 'codex'");
+        const hours = args.horizon_hours ?? 168;
+        if (typeof hours !== "number" || !Number.isFinite(hours) || hours < 1 || hours > 168)
+          throw new ContractErrorException(
+            "invalid_args",
+            "'horizon_hours' must be a number from 1 to 168"
+          );
+        return contractAnswer(await allowanceStatus(hours * 3_600_000));
+      } catch (e) {
+        return contractErrorAnswer(e);
+      }
+    },
+  });
+
   // ── Session Tools ────────────────────────────────────────────────────
 
   tools.push({
@@ -1959,8 +2546,17 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         model: {
           type: "string",
           description:
-            "Model identifier (e.g., 'google@gemini-2.0-flash', 'x-ai/grok-code-fast-1')",
+            "Model name. Pass the bare name (e.g. 'gpt-6.1-sol'): claudish routing picks the " +
+            "provider from the user's setup. A 'provider@' on a catalog model is removed " +
+            "unless 'user_required_provider' is true.",
         },
+        user_required_provider: {
+          type: "boolean",
+          description:
+            "True only when the USER named the provider: the 'provider@model' spec is then " +
+            "used as given.",
+        },
+        user_required_model: { type: "boolean", description: USER_REQUIRED_MODEL_DESCRIPTION },
         prompt: {
           type: "string",
           description: "Initial prompt to send. If omitted, send later via send_input.",
@@ -1986,9 +2582,28 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
             "Flags the pane owns or that only work in print mode are refused. NOTE: split on " +
             "whitespace, so a flag VALUE containing spaces cannot be expressed here.",
         },
+        effort: {
+          type: "string",
+          enum: [...EFFORT_LEVELS, KEEP_EFFORT],
+          description:
+            "Reasoning effort for the whole session. Take it from list_models' " +
+            "'Recommended effort by task type' table: your task's column, this model's row. " +
+            "Pinned on every request (claudish --effort-override), over one in claude_flags. " +
+            "Omitted for a model that has a row, nothing starts and the answer is " +
+            `'needs_effort' with that row; "${KEEP_EFFORT}" keeps Claude Code's own level.`,
+        },
         work_dir: {
           type: "string",
           description: "Working directory for the session (default: current directory)",
+        },
+        setup_from: {
+          type: ["string", "null"],
+          description:
+            "Directory whose .claude/settings.json and settings.local.json the session " +
+            "inherits (enabled plugins, permissions, env), so a session in another work_dir " +
+            "keeps the caller's plugins and agents; an explicit path must be an existing " +
+            "directory. Default: the caller's project directory, " +
+            "when work_dir differs from it. null keeps the session on work_dir's own settings only.",
         },
       },
       required: ["model"],
@@ -1997,6 +2612,8 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
     handler: async (args) => {
       try {
         const claudishFlags = buildChildClaudeFlags(args.agent, args.claude_flags) ?? [];
+        const effort = effortArg(args.effort);
+        if (effort) claudishFlags.push("--effort-override", effort);
         // Refusals first, before any credential work: reserved or positional flags, then
         // a missing magmux (its message starts with the code word). An unknown --agent is
         // refused by the child itself, before any model request (D11).
@@ -2017,7 +2634,30 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
         // reads project-local config relative to process.cwd(), so the parent
         // would decide with the wrong project's rules. process.chdir() is not
         // an option — it is process-global and races concurrent calls.
-        const requestedModel = args.model as string;
+        const { specs, stripped } = strippedProviders(
+          [args.model as string],
+          new Set(args.user_required_provider === true ? [args.model as string] : [])
+        );
+        const requestedModel = specs[0];
+        const choice = modelChoiceStop(
+          [{ given: args.model as string, spec: requestedModel }],
+          new Set(args.user_required_model === true ? [args.model as string] : []),
+          "with user_required_model: true",
+          // Project rules are read from this process's cwd, like route() (see pinning above).
+          {
+            projectRulesReadable:
+              typeof args.work_dir !== "string" || resolve(args.work_dir) === process.cwd(),
+          }
+        );
+        if (choice) return choice;
+        const recommended =
+          args.effort === undefined ? effortClarification([args.model as string]) : undefined;
+        if (recommended) {
+          return needsEffortResult(
+            recommended,
+            `with effort: "<level>" (effort: "${KEEP_EFFORT}" keeps Claude Code's own)`
+          );
+        }
         const workDir = args.work_dir as string | undefined;
 
         const plan = await prehydrateCredentialsForSpawn([requestedModel], {
@@ -2039,6 +2679,8 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
           timeoutSeconds: args.timeout_seconds as number | undefined,
           claudishFlags,
           cwd: workDir,
+          // Claude Code reads project settings only from the child's own cwd.
+          setupFrom: resolveSetupFrom(args.setup_from, workDir, process.cwd()),
           parentClaudeSessionId,
         });
 
@@ -2049,6 +2691,9 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
               text: JSON.stringify({
                 session_id: sessionId,
                 state: sessionManager.getSession(sessionId).state,
+                ...(stripped.length > 0
+                  ? { model: requestedModel, note: strippedNote(stripped) }
+                  : {}),
               }),
             },
           ],
@@ -2100,7 +2745,10 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
     },
     group: "session",
     handler: async (args) => {
-      const result = sessionManager.sendInput(args.session_id as string, args.text as string);
+      const result = sessionManager.sendInput(
+        requiredString(args.session_id, "session_id"),
+        requiredString(args.text, "text")
+      );
       return {
         content: [{ type: "text" as const, text: JSON.stringify(result) }],
       };
@@ -2128,7 +2776,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
     handler: async (args) => {
       try {
         const output = sessionManager.getOutput(
-          args.session_id as string,
+          requiredString(args.session_id, "session_id"),
           args.tail_lines as number | undefined
         );
         return {
@@ -2246,7 +2894,7 @@ function defineTools(sessionManager: SessionManager, nested: boolean): ToolDefin
     handler: async (args) => {
       try {
         const diagnostics = sessionManager.getDiagnostics(
-          args.session_id as string,
+          requiredString(args.session_id, "session_id"),
           args.event_limit as number | undefined
         );
         return {
@@ -2380,7 +3028,56 @@ function unknownToolModeWarning(mode: string): string | undefined {
 
 // ─── Server Setup ────────────────────────────────────────────────────────────
 
+/**
+ * Whether `claudish --mcp` writes the debug log (`logs/` in the working directory):
+ * the same switches as every other claudish run. `--debug-claudish` / `-d` turn it
+ * on and `--no-debug-claudish` off, the last one on the command line winning; without
+ * a flag, `CLAUDISH_DEBUG` decides (1/true on, 0/false or unset off). The MCP server
+ * runs no `parseArgs`, so it reads these itself.
+ */
+export function mcpDebugLogEnabled(
+  argv: readonly string[],
+  env: Record<string, string | undefined>
+): boolean {
+  let flag: boolean | undefined;
+  for (const arg of argv) {
+    if (arg === "--debug-claudish" || arg === "-d") flag = true;
+    else if (arg === "--no-debug-claudish") flag = false;
+  }
+  if (flag !== undefined) return flag;
+  const fromEnv = env.CLAUDISH_DEBUG?.toLowerCase();
+  return fromEnv === "1" || fromEnv === "true";
+}
+
 async function main() {
+  // FIRST, before anything can start loadHooksOnce(): descriptor 1 belongs to
+  // the JSON-RPC writer alone. Every other stdout route — Bun's native
+  // console.log, process.stdout.write, fs.writeSync(1), Bun.write(Bun.stdout),
+  // an inheriting child — lands on stderr or in the debug log, so no hook
+  // output (and no stray write of claudish's own) can corrupt the protocol.
+  // Where libc cannot be bound, `active` is false, stdout is untouched, and the
+  // loader loads no user hook module in this process.
+  const iso: ProtocolStdout = isolateProtocolStdout();
+
+  // The always-on structural log (~/.claudish/logs/claudish-mcp_*.log, never
+  // stdout) records why a tool answered from a fallback; `--log-off` disables it,
+  // as for every other claudish run. The debug log is also where hook output and
+  // diverted stdout writes go.
+  const argv = process.argv.slice(2);
+  initLogger(
+    mcpDebugLogEnabled(argv, process.env),
+    "debug",
+    argv.includes("--log-off"),
+    "claudish-mcp",
+    500
+  );
+  if (!iso.active) log(`[mcp] protocol stdout not isolated: ${iso.reason ?? "unknown"}`);
+
+  // Session hooks need the engine without a proxy, so loading starts now, in the
+  // background. The MCP server's own proxy (run_prompt, preflight) awaits the
+  // same memoised promise before it builds a handler.
+  void loadHooksOnce({ hostMode: "mcp" });
+
   const toolMode = (process.env.CLAUDISH_MCP_TOOLS || "all").toLowerCase();
   // Inside a session a claudish owner started, one level of nesting is the limit:
   // only the one-shot tools of NESTED_MCP_TOOL_NAMES, intersected with the groups
@@ -2493,14 +3190,20 @@ async function main() {
     }
   });
 
-  // Connect via stdio transport.
-  const transport = new StdioServerTransport();
+  // Connect via stdio transport, writing through the protocol writer (the real
+  // stdout's private descriptor when isolation is active).
+  const transport = new StdioServerTransport(process.stdin, iso.protocolOut);
   await server.connect(transport);
   installMcpShutdown(sessionManager);
   // The startup sweep: panes whose owner died (and whose watcher died too) are reaped
   // after an identity check. Asynchronous, and once per root per process — the first
   // pane's own sweep (ensureSwept in startPaneSession) is this one, not a second `ps`.
-  void ensureSwept(sockRootFor()).catch(() => undefined);
+  // A nested server registers no session tools and never spawns a pane, so it has
+  // nothing to sweep.
+  if (!nested)
+    void ensureSwept(sockRootFor()).catch((err: unknown) =>
+      log(`[mcp] stale pane sweep failed: ${err instanceof Error ? err.message : String(err)}`)
+    );
 }
 
 /**

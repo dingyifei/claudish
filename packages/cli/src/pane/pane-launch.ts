@@ -24,7 +24,6 @@ import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { promisify } from "node:util";
 import {
   CLAUDISH_EXITING_FLAGS,
   CLAUDISH_FLAG_ARITY,
@@ -177,6 +176,12 @@ export interface PaneEnvInput {
   cwd: string;
   /** the control directory holding `sh-shim` */
   ctlDir: string;
+  /**
+   * This process's active `--config` / `CLAUDISH_CONFIG` file (`getConfigFileOverride()`),
+   * or null. Set as the child's `CLAUDISH_CONFIG`, so the child reads the config its
+   * parent reads, whatever `parentEnv` carries.
+   */
+  configFile: string | null;
   platform?: NodeJS.Platform;
   /** the pane's size at launch (already clamped); DEFAULT_PANE_COLS × DEFAULT_PANE_ROWS when absent */
   cols?: number;
@@ -185,8 +190,11 @@ export interface PaneEnvInput {
 
 /**
  * magmux's environment: the parent's minus the stripped, terminal-identity and host-
- * identity keys, plus the geometry, the slot env, the pane markers, the snapshot, and
- * finally `SHELL=<ctlDir>/sh-shim` (after the snapshot, which keeps the real `SHELL`).
+ * identity keys, plus the geometry, the slot env, the parent's config file, the pane
+ * markers, the snapshot, and finally `SHELL=<ctlDir>/sh-shim` (after the snapshot,
+ * which keeps the real `SHELL`). The markers and the config travel only here, in the
+ * spawn environment: the child honours them because no env file can set them
+ * (launch-env.ts).
  */
 export function buildPaneEnv(input: PaneEnvInput): { magmuxEnv: Record<string, string> } {
   const env: Record<string, string> = {};
@@ -208,6 +216,7 @@ export function buildPaneEnv(input: PaneEnvInput): { magmuxEnv: Record<string, s
     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
   if (input.parentEnv.CLAUDE_CODE_NATIVE_CURSOR === undefined) env.CLAUDE_CODE_NATIVE_CURSOR = "1";
   Object.assign(env, input.slotEnv);
+  if (input.configFile !== null) env.CLAUDISH_CONFIG = input.configFile;
   env[ENV.CLAUDISH_PANE_CHILD] = "1";
   env[ENV.CLAUDISH_PANE_CWD] = input.cwd;
   delete env[ENV.CLAUDISH_PANE_ENV];
@@ -321,6 +330,7 @@ const MODE_FLAGS = [
  * a subcommand instead of the REPL, which the child-side assertion cannot catch.
  */
 export const SUBCOMMAND_WORDS = [
+  "account",
   "update",
   "init",
   "profile",
@@ -331,7 +341,8 @@ export const SUBCOMMAND_WORDS = [
   "providers",
   "proxy",
   "keychain",
-  "behavior",
+  "subscription",
+  "hooks",
   "team",
   "login",
   "logout",
@@ -353,6 +364,22 @@ function reservedMessage(flag: string): string | null {
   if ((MODE_FLAGS as readonly string[]).includes(flag))
     return `${flag} would start a different claudish mode inside the pane`;
   return null;
+}
+
+/**
+ * SlotRow.agent_requested: the value of the LAST `--agent` in the child's flags (both
+ * `--agent x` and `--agent=x`); null when there is none. `buildChildClaudeFlags` has
+ * already folded the `agent` argument and any `--agent` in `claude_flags` into one pair.
+ */
+export function requestedAgentOf(flags: readonly string[]): string | null {
+  let agent: string | null = null;
+  for (let i = 0; i < flags.length; i++) {
+    const [name, inline] = splitFlag(flags[i] as string);
+    if (name !== "--agent") continue;
+    const value = inline ?? flags[i + 1];
+    if (value && !value.startsWith("-")) agent = value;
+  }
+  return agent;
 }
 
 /** Whether the flags visibly remove the Read tool (§2.3 rule 4). */
@@ -519,7 +546,6 @@ type MagmuxBinary = { binary: string; version: string };
 const magmuxCache = new Map<string, MagmuxBinary>();
 /** The probe in flight per key: six slots starting at once run `--version` once, not six times. */
 const magmuxProbes = new Map<string, Promise<MagmuxBinary>>();
-const execFileAsync = promisify(execFile);
 
 /** The magmux binary and its version (≥ `MIN_MAGMUX_VERSION`), cached per process. Never a `-p` fallback. */
 export async function assertMagmuxAvailable(binary?: string): Promise<MagmuxBinary> {
@@ -559,20 +585,60 @@ async function probeMagmux(binary?: string): Promise<MagmuxBinary> {
   return { binary: found, version };
 }
 
+/** How long one `magmux --version` run may take before it is killed and counted as no answer. */
+const MAGMUX_VERSION_TIMEOUT_MS = 5000;
+
 /** The `X.Y.Z` from one `<binary> --version` run, read from stdout and stderr together; "" when absent. */
 async function readMagmuxVersion(found: string): Promise<string> {
-  let out = "";
-  try {
-    // async: the first create_session or team run must not stall the MCP server's event
-    // loop for up to 5 s (every other session's frames and socket share it)
-    const r = await execFileAsync(found, ["--version"], { encoding: "utf8", timeout: 5000 });
-    out = `${r.stdout}\n${r.stderr}`;
-  } catch (e) {
-    throw new MagmuxUnavailableError(
-      `magmux_unavailable: ${found} --version failed: ${e instanceof Error ? e.message : String(e)}`
-    );
-  }
+  const out = await runMagmuxVersion(found, MAGMUX_VERSION_TIMEOUT_MS);
   return out.match(/(\d+\.\d+\.\d+)/)?.[1] ?? "";
+}
+
+/**
+ * One `<binary> --version` run, bounded by a deadline that does NOT depend on the child exiting.
+ * execFile's own `timeout` only sends a signal and then waits for the child to close: a child that
+ * ignores SIGTERM (or whose exit is never observed) kept the promise pending, and because
+ * `assertMagmuxAvailable` hands one in-flight probe to every caller, every later pane start in the
+ * process hung with it. On expiry the run rejects at once, the child is SIGKILLed, and its pipes
+ * are released (a grandchild may still hold them open).
+ */
+function runMagmuxVersion(found: string, timeoutMs: number): Promise<string> {
+  return new Promise((resolveRun, rejectRun) => {
+    let settled = false;
+    let child: ChildProcess | undefined;
+    const timer = setTimeout(() => {
+      fail(`no answer in ${timeoutMs} ms`);
+      try {
+        child?.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+      child?.stdout?.destroy();
+      child?.stderr?.destroy();
+    }, timeoutMs);
+    const settle = (): boolean => {
+      if (settled) return false;
+      settled = true;
+      clearTimeout(timer);
+      return true;
+    };
+    const fail = (detail: string): void => {
+      if (!settle()) return;
+      rejectRun(
+        new MagmuxUnavailableError(`magmux_unavailable: ${found} --version failed: ${detail}`)
+      );
+    };
+    try {
+      // async: the first create_session or team run must not stall the MCP server's event
+      // loop for up to 5 s (every other session's frames and socket share it)
+      child = execFile(found, ["--version"], { encoding: "utf8" }, (error, stdout, stderr) => {
+        if (error) return fail(error.message);
+        if (settle()) resolveRun(`${stdout}\n${stderr}`);
+      });
+    } catch (e) {
+      fail(e instanceof Error ? e.message : String(e));
+    }
+  });
 }
 
 /* ───────────────────────────── launcher ───────────────────────────── */
@@ -586,7 +652,7 @@ export class ClaudishNotFoundError extends Error {
   readonly code = "pane_lost";
 }
 
-/** Which claudish the launcher `exec`s: `CLAUDISH_BIN` (`*.ts` → `<bun> run <file>`), else PATH. */
+/** Which claudish the launcher `exec`s: `CLAUDISH_BIN` (`*.ts` → `<bun> --no-env-file run <file>`), else PATH. */
 export function resolveClaudishLaunch(
   parentEnv: Record<string, string | undefined>
 ): ClaudishLaunch {

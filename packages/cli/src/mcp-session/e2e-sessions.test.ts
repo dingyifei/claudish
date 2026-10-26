@@ -49,7 +49,7 @@ describe("Group 1: MCP Protocol — session tools", () => {
   beforeAll(async () => {
     transport = new StdioClientTransport({
       command: "bun",
-      args: ["run", SERVER_ENTRY, "--mcp"],
+      args: ["--no-env-file", "run", SERVER_ENTRY, "--mcp"],
       env: Object.fromEntries(
         Object.entries({
           ...process.env,
@@ -90,6 +90,7 @@ describe("Group 1: MCP Protocol — session tools", () => {
     const result = await client.listTools();
     const names = result.tools.map((t) => t.name).sort();
     expect(names).toEqual([
+      "allowance_status",
       "cancel_session",
       "capture_session",
       "compare_models",
@@ -234,7 +235,7 @@ describe("Group 1b: MCP Protocol — session-only tools", () => {
   beforeAll(async () => {
     transport = new StdioClientTransport({
       command: "bun",
-      args: ["run", SERVER_ENTRY, "--mcp"],
+      args: ["--no-env-file", "run", SERVER_ENTRY, "--mcp"],
       env: Object.fromEntries(
         Object.entries({
           ...process.env,
@@ -278,7 +279,7 @@ describe("Group 1b: MCP Protocol — low-level-only tools", () => {
   beforeAll(async () => {
     transport = new StdioClientTransport({
       command: "bun",
-      args: ["run", SERVER_ENTRY, "--mcp"],
+      args: ["--no-env-file", "run", SERVER_ENTRY, "--mcp"],
       env: Object.fromEntries(
         Object.entries({
           ...process.env,
@@ -310,6 +311,7 @@ for (const [toolMode, expected] of [
   [
     "channel",
     [
+      "allowance_status",
       "cancel_session",
       "capture_session",
       "compare_models",
@@ -336,7 +338,7 @@ for (const [toolMode, expected] of [
     beforeAll(async () => {
       transport = new StdioClientTransport({
         command: "bun",
-        args: ["run", SERVER_ENTRY, "--mcp"],
+        args: ["--no-env-file", "run", SERVER_ENTRY, "--mcp"],
         env: Object.fromEntries(
           Object.entries({
             ...process.env,
@@ -399,7 +401,7 @@ async function runClaudeWithMcp(
     mcpServers: {
       claudish: {
         command: "bun",
-        args: ["run", SERVER_ENTRY, "--mcp"],
+        args: ["--no-env-file", "run", SERVER_ENTRY, "--mcp"],
         env: {
           CLAUDISH_MCP_TOOLS: "all",
           CLAUDISH_SESSIONS_DIR: SESSIONS_DIR,
@@ -489,10 +491,11 @@ async function runClaudeWithMcp(
 let claudeUsable = false;
 if (!SKIP_LIVE_E2E) {
   try {
-    const proc = spawn("claude", ["--version"], { stdio: "pipe" });
+    const proc = spawn("claude", ["--version"], { env: { ...process.env }, stdio: "pipe" });
     const versionOk = (await new Promise<number>((r) => proc.on("exit", (c) => r(c ?? 1)))) === 0;
     if (versionOk) {
       const probe = spawn("claude", ["-p", "--dangerously-skip-permissions", "--bare", "hi"], {
+        env: { ...process.env },
         stdio: ["ignore", "pipe", "pipe"],
       });
       let out = "";

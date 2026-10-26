@@ -19,6 +19,7 @@ import {
   launcherScript,
   mintPaneId,
   paneCommand,
+  requestedAgentOf,
   sockRootFor,
   versionAtLeast,
 } from "./pane-launch.js";
@@ -46,6 +47,23 @@ function versionBelow(v: string): string {
   const [major = 0, minor = 0, patch = 0] = v.split(".").map((x) => Number.parseInt(x, 10));
   return patch > 0 ? `${major}.${minor}.${patch - 1}` : `${major}.${minor - 1}.9`;
 }
+
+describe("requestedAgentOf", () => {
+  test.each([
+    { flags: [], expected: null },
+    { flags: ["--agent", "dev:reviewer"], expected: "dev:reviewer" },
+    { flags: ["--agent=dev:reviewer"], expected: "dev:reviewer" },
+    { flags: ["--agent", "dev:first", "--agent=dev:reviewer"], expected: "dev:reviewer" },
+    { flags: ["--agent=dev:first", "--agent", "dev:reviewer"], expected: "dev:reviewer" },
+    { flags: ["--agent", "--effort", "high"], expected: null },
+    { flags: ["--agent"], expected: null },
+    { flags: ["--agents", '{"reviewer":{}}'], expected: null },
+    { flags: ["--agent="], expected: null },
+    { flags: ["--agent=-invalid"], expected: null },
+  ])("agent request from $flags is $expected", ({ flags, expected }) => {
+    expect(requestedAgentOf(flags)).toBe(expected);
+  });
+});
 
 describe("launcher and shim", () => {
   test("the launcher cds to the realpath cwd, then execs claudish; no watcher, no PATH line", () => {
@@ -119,6 +137,7 @@ describe("pane environment", () => {
       slotEnv: { CLAUDISH_TOKEN_FILE: "/t.json" },
       cwd: "/real/cwd",
       ctlDir: "/root/launch-AAAAAA",
+      configFile: null,
     });
     for (const k of [
       "CLAUDECODE",
@@ -147,6 +166,7 @@ describe("pane environment", () => {
       slotEnv: {},
       cwd: "/c",
       ctlDir: "/r/launch-AAAAAA",
+      configFile: null,
     });
     const snap = JSON.parse(magmuxEnv.CLAUDISH_PANE_ENV as string);
     expect(snap.SHELL).toBe("/bin/zsh");
@@ -165,12 +185,38 @@ describe("pane environment", () => {
     expect(snap.CLAUDISH_PANE_CHILD).toBe("1");
   });
 
+  test("the parent's config file reaches the child in the env and the snapshot", () => {
+    // A parent started with `--config <file>`: the override is passed explicitly, so
+    // a parentEnv without CLAUDISH_CONFIG, or with another value, cannot drop it.
+    const { magmuxEnv } = buildPaneEnv({
+      parentEnv: { ...parentEnv, CLAUDISH_CONFIG: "/elsewhere.json" },
+      slotEnv: {},
+      cwd: "/c",
+      ctlDir: "/r/launch-AAAAAA",
+      configFile: "/trusted/config.json",
+    });
+    expect(magmuxEnv.CLAUDISH_CONFIG).toBe("/trusted/config.json");
+    expect(JSON.parse(magmuxEnv.CLAUDISH_PANE_ENV as string).CLAUDISH_CONFIG).toBe(
+      "/trusted/config.json"
+    );
+
+    const none = buildPaneEnv({
+      parentEnv,
+      slotEnv: {},
+      cwd: "/c",
+      ctlDir: "/r/launch-AAAAAA",
+      configFile: null,
+    });
+    expect(none.magmuxEnv.CLAUDISH_CONFIG).toBeUndefined();
+  });
+
   test("a caller's own CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is kept", () => {
     const { magmuxEnv } = buildPaneEnv({
       parentEnv: { ...parentEnv, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "0" },
       slotEnv: {},
       cwd: "/c",
       ctlDir: "/r/launch-AAAAAA",
+      configFile: null,
     });
     expect(magmuxEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("0");
   });
@@ -182,6 +228,7 @@ describe("pane environment", () => {
       slotEnv: {},
       cwd: "/c",
       ctlDir: "/r/launch-AAAAAA",
+      configFile: null,
     });
     expect(magmuxEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
     expect(magmuxEnv.CLAUDE_CODE_NATIVE_CURSOR).toBe("1");
@@ -195,6 +242,7 @@ describe("pane environment", () => {
       slotEnv: {},
       cwd: "/c",
       ctlDir: "/r/launch-AAAAAA",
+      configFile: null,
     });
     expect(magmuxEnv.CLAUDE_CODE_NATIVE_CURSOR).toBe("yes");
   });
@@ -205,6 +253,7 @@ describe("pane environment", () => {
       slotEnv: {},
       cwd: "/c",
       ctlDir: "/r/launch-AAAAAA",
+      configFile: null,
     });
     expect(magmuxEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
     expect(magmuxEnv.CLAUDE_CODE_NATIVE_CURSOR).toBe("1");
@@ -221,6 +270,7 @@ describe("pane environment", () => {
       slotEnv,
       cwd: "/c",
       ctlDir: "/r/launch-AAAAAA",
+      configFile: null,
     }).magmuxEnv;
     expect(fromDefault.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("slot-traffic");
     expect(fromDefault.CLAUDE_CODE_NATIVE_CURSOR).toBe("slot-cursor");
@@ -233,6 +283,7 @@ describe("pane environment", () => {
       slotEnv,
       cwd: "/c",
       ctlDir: "/r/launch-AAAAAA",
+      configFile: null,
     }).magmuxEnv;
     expect(fromParent.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("slot-traffic");
     expect(fromParent.CLAUDE_CODE_NATIVE_CURSOR).toBe("slot-cursor");
@@ -246,6 +297,7 @@ describe("pane environment", () => {
         slotEnv: {},
         cwd: "/c",
         ctlDir: "/r/launch-AAAAAA",
+        configFile: null,
         platform: "linux",
       })
     ).toThrow(PaneEnvTooLargeError);
@@ -255,6 +307,7 @@ describe("pane environment", () => {
         slotEnv: {},
         cwd: "/c",
         ctlDir: "/r/launch-AAAAAA",
+        configFile: null,
         platform: "linux",
       })
     ).toThrow(/over Linux's 131072-byte limit per variable/);
@@ -264,6 +317,7 @@ describe("pane environment", () => {
         slotEnv: {},
         cwd: "/c",
         ctlDir: "/r/launch-AAAAAA",
+        configFile: null,
         platform: "darwin",
       })
     ).not.toThrow();
