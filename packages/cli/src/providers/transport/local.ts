@@ -231,6 +231,7 @@ export class LocalTransport implements ProviderTransport {
       log(`[${this.displayName}] Trying health check: ${healthUrl}`);
       const response = await fetch(healthUrl, {
         method: "GET",
+        headers: await this.getHeaders(),
         signal: AbortSignal.timeout(5000),
       });
 
@@ -259,8 +260,11 @@ export class LocalTransport implements ProviderTransport {
     const modelsUrl = `${this.config.baseUrl}/v1/models`;
     try {
       log(`[${this.displayName}] Trying health check: ${modelsUrl}`);
+      // Authenticated: a server started with an API key (omlx, `vllm --api-key`) answers
+      // an anonymous /v1/models with 401, which this probe would report as "not running".
       const response = await fetch(modelsUrl, {
         method: "GET",
+        headers: await this.getHeaders(),
         signal: AbortSignal.timeout(5000),
       });
       if (response.ok) {
