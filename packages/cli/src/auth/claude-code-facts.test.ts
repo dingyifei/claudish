@@ -1,67 +1,73 @@
 import { describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
-import { resolve } from "node:path";
-import {
-  claudeCodeKeychainService,
-  claudeCodeKeychainServiceCandidates,
-} from "./claude-code-facts.js";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { claudeCodeConfigDir, claudeCodeGlobalConfigPath } from "./claude-code-facts.js";
 
-function expectedService(configDir: string): string {
-  const hash = createHash("sha256").update(configDir).digest("hex").slice(0, 8);
-  return `Claude Code-${hash}-credentials`;
-}
-
-describe("Claude Code Keychain service facts", () => {
-  test("uses the unsuffixed service when CLAUDE_CONFIG_DIR is unset", () => {
-    expect(claudeCodeKeychainService({ HOME: "/Users/tester" })).toBe("Claude Code-credentials");
-
-    // Mutation caught: append a hash unconditionally, which loses default-dir
-    // logins stored under Claude Code-credentials.
+// Claude Code's rule, measured on 2.1.325: unset → `~/.claude`; any string value,
+// empty and whitespace-only included → `resolve(cwd, value.normalize("NFC"))`.
+describe("claudeCodeConfigDir follows Claude Code's CLAUDE_CONFIG_DIR rule", () => {
+  // REGRESSION: an empty CLAUDE_CONFIG_DIR was treated as unset and answered ~/.claude
+  test("an empty value resolves to the working directory", () => {
+    expect(claudeCodeConfigDir({ HOME: "/h", CLAUDE_CONFIG_DIR: "" }, "/w")).toBe("/w");
   });
 
-  test("treats an explicitly named default ~/.claude directory as unsuffixed", () => {
-    const env = {
-      HOME: "/Users/tester",
-      CLAUDE_CONFIG_DIR: "/Users/tester/.claude",
-    };
-    expect(claudeCodeKeychainService(env)).toBe("Claude Code-credentials");
-
-    // Mutation caught: hash every explicitly set CLAUDE_CONFIG_DIR even when it
-    // resolves to Claude Code's default directory.
+  // REGRESSION: a CLAUDE_CONFIG_DIR with surrounding spaces was trimmed
+  test("a value with surrounding spaces is taken as given and resolved against cwd", () => {
+    expect(claudeCodeConfigDir({ CLAUDE_CONFIG_DIR: " /x " }, "/w")).toBe("/w/ /x ");
   });
 
-  test("hashes the resolved custom config directory into the service name", () => {
-    const env = {
-      HOME: "/Users/tester",
-      CLAUDE_CONFIG_DIR: "profiles/custom-claude",
-    };
-    const resolved = resolve(process.cwd(), env.CLAUDE_CONFIG_DIR);
-
-    expect(claudeCodeKeychainService(env)).toBe(expectedService(resolved));
-    expect(claudeCodeKeychainService(env)).toMatch(/^Claude Code-[0-9a-f]{8}-credentials$/);
-
-    // Mutation caught: restore the hardcoded Claude Code-credentials lookup or
-    // hash the unresolved relative string instead of its config directory.
+  // REGRESSION: a decomposed CLAUDE_CONFIG_DIR was not NFC-normalized
+  test("a decomposed value is NFC-normalized", () => {
+    expect(claudeCodeConfigDir({ CLAUDE_CONFIG_DIR: "café" }, "/w")).toBe("/w/café");
   });
 
-  test("candidate probing covers resolved, raw, slash-stripped, and legacy names", () => {
-    const raw = "/Users/tester/custom-claude/";
-    const stripped = "/Users/tester/custom-claude";
-    const candidates = claudeCodeKeychainServiceCandidates({
-      HOME: "/Users/tester",
-      CLAUDE_CONFIG_DIR: raw,
-    });
+  // REGRESSION: a relative CLAUDE_CONFIG_DIR resolved against process.cwd(), ignoring the given cwd
+  test("a relative value resolves against the given cwd", () => {
+    expect(claudeCodeConfigDir({ CLAUDE_CONFIG_DIR: "rel" }, "/w")).toBe("/w/rel");
+  });
 
-    expect(candidates).toEqual([
-      expectedService(resolve(raw)),
-      expectedService(raw),
-      "Claude Code-credentials",
-    ]);
-    // The slash-stripped raw form equals the resolved absolute form here and is
-    // intentionally de-duplicated rather than probed twice.
-    expect(candidates[0]).toBe(expectedService(stripped));
+  test("unset falls back to .claude under HOME", () => {
+    expect(claudeCodeConfigDir({ HOME: "/h" }, "/w")).toBe("/h/.claude");
+  });
+});
 
-    // Mutation caught: probe only the guessed normalized service. Until the
-    // installed binary's raw-vs-resolved rule is pinned, each candidate is needed.
+describe("claudeCodeGlobalConfigPath", () => {
+  // Measured on Claude Code 2.1.325: an empty value moves the config dir to cwd,
+  // but `.claude.json` stays under HOME.
+  test("an empty value reads .claude.json under HOME", () => {
+    expect(claudeCodeGlobalConfigPath({ HOME: "/h", CLAUDE_CONFIG_DIR: "" }, "/w")).toBe(
+      "/h/.claude.json"
+    );
+  });
+
+  // REGRESSION: the global config path trimmed CLAUDE_CONFIG_DIR before resolving it
+  test("a value with surrounding spaces keeps them", () => {
+    expect(claudeCodeGlobalConfigPath({ HOME: "/h", CLAUDE_CONFIG_DIR: " /x " }, "/w")).toBe(
+      "/w/ /x /.claude.json"
+    );
+  });
+
+  // Claude Code 2.1.333's `nE`: a non-empty legacy `<config dir>/.config.json` wins.
+  test("a non-empty legacy .config.json in the config dir is the file", () => {
+    const home = mkdtempSync(join(tmpdir(), "claudish-legacy-config-"));
+    try {
+      mkdirSync(join(home, ".claude"));
+      writeFileSync(join(home, ".claude", ".config.json"), "{}");
+      expect(claudeCodeGlobalConfigPath({ HOME: home }, "/w")).toBe(
+        join(home, ".claude", ".config.json")
+      );
+      writeFileSync(join(home, ".claude", ".config.json"), "");
+      expect(claudeCodeGlobalConfigPath({ HOME: home }, "/w")).toBe(join(home, ".claude.json"));
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  // `SD()`: a custom OAuth URL names the file `.claude-custom-oauth.json`.
+  test("a custom OAuth URL adds the -custom-oauth suffix", () => {
+    expect(
+      claudeCodeGlobalConfigPath({ HOME: "/h", CLAUDE_CODE_CUSTOM_OAUTH_URL: "https://x" }, "/w")
+    ).toBe("/h/.claude-custom-oauth.json");
   });
 });

@@ -159,11 +159,43 @@ export interface TokenExchangeResult {
   refreshToken?: string;
   expiresAt: number;
   accountId?: string;
+  /** Epoch ms the refresh token ends, when the vendor named its lifetime. */
+  refreshTokenExpiresAt?: number;
+  /** The scopes the new token has, when the vendor named them. */
+  scopes?: string[];
 }
 
 /** The OAuth port. One implementation per vendor; injected, never imported. */
 export interface TokenExchange {
-  refresh(record: StoredTokenRecord, ref: AccountRef): Promise<TokenExchangeResult>;
+  /**
+   * `beforeSend`, when given, is awaited immediately before EVERY request the
+   * exchange sends (a retry included); a throw stops the exchange with that
+   * error, unchanged, and nothing more is sent.
+   */
+  refresh(
+    record: StoredTokenRecord,
+    ref: AccountRef,
+    opts?: { beforeSend?: () => Promise<void> }
+  ): Promise<TokenExchangeResult>;
+}
+
+/**
+ * The harness fields after a refresh. `refreshTokenExpiresAt` follows Claude
+ * Code's own refresh: one that is absent stays absent, and a refresh never
+ * extends it. `scopes` are the ones the vendor named, else the stored ones.
+ */
+function refreshedHarness(
+  harness: Record<string, unknown>,
+  result: TokenExchangeResult
+): Record<string, unknown> {
+  const stored = harness.refreshTokenExpiresAt;
+  return {
+    ...harness,
+    ...(typeof stored === "number" && result.refreshTokenExpiresAt !== undefined
+      ? { refreshTokenExpiresAt: Math.min(stored, result.refreshTokenExpiresAt) }
+      : {}),
+    ...(result.scopes ? { scopes: result.scopes } : {}),
+  };
 }
 
 /** The vendor said the presented refresh token is no longer valid. */
@@ -203,6 +235,17 @@ export class ExchangeOutcomeUnknownError extends Error {
   }
 }
 
+/**
+ * The exchange stopped before sending a request: every earlier request of it was
+ * answered without a rotation. Settled like a `beforeSend` refusal.
+ */
+export class ExchangeNotSentError extends Error {
+  constructor(detail: string) {
+    super(`the token exchange was not sent: ${detail}`);
+    this.name = "ExchangeNotSentError";
+  }
+}
+
 export interface TokenManagerOptions {
   store: TokenStore;
   exchange: TokenExchange;
@@ -216,8 +259,15 @@ export interface TokenManagerOptions {
    * for any reason (nothing was spent yet); `before-persist` runs after the
    * vendor rotated, so it refuses only a CONFIRMED removal or rebinding — a
    * disabled row or an unreadable account list must not discard a new grant.
+   * `store-empty` runs when the store held nothing, before the terminal login
+   * demand: it refuses like `before-exchange`, and it must also refuse when the
+   * account list could not be READ just now — a last-known-good list still
+   * names this store, so "unchanged" is unproven there (MTL-372 review round 2).
    */
-  validateAccount?: (ref: AccountRef, phase: "before-exchange" | "before-persist") => void;
+  validateAccount?: (
+    ref: AccountRef,
+    phase: "before-exchange" | "before-persist" | "store-empty"
+  ) => void;
   /**
    * A SECOND store that also holds this account's material (Claude Code's
    * item). Phase 4 (ai-docs/architecture/accounts.md) wires it; the out-of-band
@@ -229,6 +279,20 @@ export interface TokenManagerOptions {
   env?: NodeJS.ProcessEnv;
   /** Seam: mint the per-persist write id (random by default). */
   newWriteId?: () => string;
+  /**
+   * Runs under the gate after the rotation journal is persisted, immediately
+   * before each request the exchange sends (a retry included). A throw stops
+   * the refresh: nothing more is sent, this holder's journal is cleared (the
+   * vendor answered every request sent, or none was), and the error is thrown.
+   * A recovery's refusal puts the earlier attempt's journal back as unknown
+   * instead: this holder's refusal does not settle that attempt.
+   */
+  beforeSend?: (ref: AccountRef) => Promise<void>;
+  /**
+   * Runs under the gate after a refresh this manager made was persisted, with
+   * the record as written. Throwing makes the call fail; the record stays.
+   */
+  afterRefresh?: (ref: AccountRef, record: StoredTokenRecord) => Promise<void>;
   /**
    * Seam: how a `lock-hold-forever` holder waits. The default never resolves and
    * keeps the process alive, so the gate's heartbeat keeps running.
@@ -341,6 +405,8 @@ export class TokenManager {
   private readonly env: NodeJS.ProcessEnv;
   private readonly newWriteId: () => string;
   private readonly holdForever: () => Promise<void>;
+  private readonly beforeSend: TokenManagerOptions["beforeSend"];
+  private readonly afterRefresh: TokenManagerOptions["afterRefresh"];
 
   /**
    * In-process single flight. Non-forced requests share `provider:id`; a forced
@@ -360,6 +426,8 @@ export class TokenManager {
     this.lockPathFor =
       opts.lockPathFor ?? ((ref) => accountLockPath(ref.provider, ref.id, this.env));
     this.newWriteId = opts.newWriteId ?? (() => randomBytes(8).toString("hex"));
+    this.beforeSend = opts.beforeSend;
+    this.afterRefresh = opts.afterRefresh;
     this.holdForever =
       opts.holdForever ??
       (() =>
@@ -406,6 +474,15 @@ export class TokenManager {
   ): Promise<AccessTokenResult> {
     const current = await this.readOrThrow(ref, { uncached: forced });
     if (!current) {
+      // An empty store is "needs a login" only while the row still names it.
+      // A row rebound to another store (the legacy Codex file moved into the
+      // Keychain, MTL-372) left this store empty on purpose: revalidating first
+      // turns that into the transient "account changed while leasing" (503),
+      // retried on the same hop, instead of a terminal login demand that walks a
+      // bare chain to a metered hop. Its own phase: an account list that could
+      // not be read is transient HERE, while `before-exchange` keeps serving
+      // the last-known-good list for a store that does hold material.
+      this.validateAccount?.(ref, "store-empty");
       throw new NeedsReauthError(
         `No stored credential for ${ref.label}. Run a login for this account.`
       );
@@ -570,6 +647,9 @@ export class TokenManager {
     this.validateAccount?.(ref, "before-exchange");
     let record = await this.readOrThrow(ref, { uncached: true });
     if (!record) {
+      // As in `resolve`: a store emptied by a store-only rebind, or an empty
+      // store read while the account list cannot be, is transient.
+      this.validateAccount?.(ref, "store-empty");
       throw new NeedsReauthError(
         `No stored credential for ${ref.label}. Run a login for this account.`
       );
@@ -633,6 +713,58 @@ export class TokenManager {
     };
   }
 
+  /**
+   * This attempt sent nothing that rotated: every request it sent was answered
+   * without a rotation, or none was sent. Its own journal is cleared. A
+   * recovery's record still carries the earlier attempt's journal, which this
+   * attempt did not settle: that journal is put back, as unknown, for the next
+   * holder to recover.
+   */
+  private async settleUnsent(
+    ref: AccountRef,
+    record: StoredTokenRecord,
+    handle: LockHandle
+  ): Promise<void> {
+    const earlier = record.journal;
+    if (!earlier) {
+      await this.persist(ref, { ...record, journal: null }, handle, "journal-clear");
+      return;
+    }
+    await this.persist(
+      ref,
+      { ...record, journal: { ...earlier, state: "unknown" } },
+      handle,
+      "journal"
+    );
+  }
+
+  /**
+   * The `beforeSend` hook handed to the exchange, and whether an error means
+   * nothing more was sent: the hook's refusal, or a deadline that ran out first.
+   */
+  private sendGuard(ref: AccountRef): {
+    opts?: { beforeSend: () => Promise<void> };
+    unsent: (err: unknown) => boolean;
+  } {
+    const hook = this.beforeSend;
+    if (!hook) return { unsent: (err) => err instanceof ExchangeNotSentError };
+    let refusal: { err: unknown } | undefined;
+    return {
+      opts: {
+        beforeSend: async () => {
+          try {
+            await hook(ref);
+          } catch (err) {
+            refusal = { err };
+            throw err;
+          }
+        },
+      },
+      unsent: (err) =>
+        err instanceof ExchangeNotSentError || (refusal !== undefined && refusal.err === err),
+    };
+  }
+
   private async exchangeAndPersist(
     ref: AccountRef,
     record: StoredTokenRecord,
@@ -653,8 +785,9 @@ export class TokenManager {
     const journalled = await this.persist(ref, { ...record, journal }, handle, "journal");
 
     let result: TokenExchangeResult;
+    const guard = this.sendGuard(ref);
     try {
-      const inFlight = this.exchange.refresh(record, ref);
+      const inFlight = this.exchange.refresh(record, ref, guard.opts);
       if (accountsFaultArmed("steal-lock-mid-exchange", this.env)) {
         // V2f / V10b (ai-docs/architecture/accounts-validation.md): ownership
         // changes while the exchange is on the wire.
@@ -662,6 +795,10 @@ export class TokenManager {
       }
       result = await inFlight;
     } catch (err) {
+      if (guard.unsent(err)) {
+        await this.settleUnsent(ref, record, handle);
+        throw err;
+      }
       if (err instanceof InvalidGrantError || err instanceof RefreshTokenRejectedError) {
         return this.handleInvalidGrant(ref, record, handle, recovering, outOfBandRetried, err);
       }
@@ -707,6 +844,10 @@ export class TokenManager {
     this.validateAccount?.(ref, "before-persist");
     const latest = await this.readOrThrow(ref, { uncached: true });
     if (!latest) {
+      // The `before-persist` check above ran BEFORE this read, so a rebind that
+      // emptied the store in between is caught only here. `store-empty`, not
+      // `before-persist`: an unknown binding must not become a login demand.
+      this.validateAccount?.(ref, "store-empty");
       throw new NeedsReauthError(
         `The stored credential for ${ref.label} was removed during refresh.`
       );
@@ -728,6 +869,7 @@ export class TokenManager {
       ...((result.accountId ?? record.accountId)
         ? { accountId: result.accountId ?? record.accountId }
         : {}),
+      ...(record.harness ? { harness: refreshedHarness(record.harness, result) } : {}),
     };
 
     // 5. Fence, persist, THEN return. A token returned before its persist
@@ -737,6 +879,7 @@ export class TokenManager {
       // Only a failure recorded against an OLDER generation is healed by this one.
       await this.state.clearNeedsReauth(ref, { belowGeneration: written.generation });
     }
+    await this.afterRefresh?.(ref, written);
     return { accessToken: written.accessToken, record: written, refreshed: true };
   }
 
@@ -972,7 +1115,14 @@ export class TokenManager {
         const other = await this.secondary.read(ref, { uncached: true });
         if (other && other.fingerprint !== record.fingerprint) {
           log(`[accounts] ${ref.label}: the peer store rotated; adopting and retrying once`);
-          const adopted = await this.persist(ref, { ...other, journal: null }, handle, "adopt");
+          // The peer store holds tokens only.
+          const harness = other.harness ?? record.harness;
+          const adopted = await this.persist(
+            ref,
+            { ...other, ...(harness ? { harness } : {}), journal: null },
+            handle,
+            "adopt"
+          );
           return this.exchangeAndPersist(ref, adopted, handle, recovering, true);
         }
       }

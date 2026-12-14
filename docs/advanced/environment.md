@@ -45,6 +45,12 @@ Claude Code standard. Fallback if `CLAUDISH_MODEL` isn't set.
 export ANTHROPIC_MODEL='gpt-4o'  # Auto-detected → OpenAI
 ```
 
+A claudish started inside another claudish session does not take the `ANTHROPIC_MODEL` that
+the parent claudish set. The parent records the values it set in `CLAUDISH_SET_MODEL_VARS`;
+a nested launch skips `ANTHROPIC_MODEL` while it still holds that recorded value. Give the
+nested launch `--model`, `CLAUDISH_MODEL` or a profile model. A value you export yourself in
+that shell is still used.
+
 ---
 
 ## Model Mapping
@@ -105,14 +111,10 @@ export CLAUDISH_CLASSIFIER_PROVIDER=anthropic
 
 ### `CLAUDISH_CLASSIFIER_MODEL`
 
-Native Claude model the classifier request is rewritten onto. Setting it also enables passthrough. CLI equivalent: `--classifier-model <id>`.
-
-Left unset, claudish resolves a current Sonnet-tier model rather than a pinned id: your own
-`--model-sonnet` mapping when it names a real `claude-sonnet-*` model, then the model catalog's
-current Anthropic Sonnet pointer, then a built-in fallback if the catalog is unavailable.
+Native Claude model the classifier request is rewritten onto. Setting it also enables passthrough. Defaults to the newest Sonnet in the cloud models catalog, read for each classifier request. With no catalog and no model named, the classifier request is answered with a 400 `invalid_request_error` that names this variable and `--classifier-model`; it is never sent upstream. CLI equivalent: `--classifier-model <id>`.
 
 ```bash
-export CLAUDISH_CLASSIFIER_MODEL=claude-sonnet-5
+export CLAUDISH_CLASSIFIER_MODEL=claude-sonnet-5-5
 ```
 
 ### `CLAUDISH_CLASSIFIER_DEBUG`
@@ -182,6 +184,28 @@ The banner names the provider, the host, the reason, the attempt count and a liv
 Independent of `CLAUDISH_RECOVERY`: the UI switch never decides whether a retry happens, only whether it is visible.
 
 Full rationale — the measurements behind the deadline, and why the handoff status is 503 — is in `ai-docs/architecture/network-recovery.md`.
+
+---
+
+## Catalog Endpoints
+
+### `CLAUDISH_CATALOG_URL`
+
+The cloud models catalog endpoint. Default: the published `queryModels` service.
+
+```bash
+export CLAUDISH_CATALOG_URL='https://staging.example.com/queryModels'
+```
+
+Every other models-index endpoint (plans, recommended, search, top100, probe models) is derived from this host, so one setting moves the whole service. A URL that does not end in `/queryModels` (a plain file) has no siblings to derive; set the variables below as well.
+
+### `CLAUDISH_PLANS_URL`
+
+The subscription plans endpoint. Default: `queryPlans` on the `CLAUDISH_CATALOG_URL` host.
+
+### `CLAUDISH_PROBE_MODELS_URL`
+
+The endpoint the Test All probe reads its probe picks from (one model per provider). Default: `probeModels` on the `CLAUDISH_CATALOG_URL` host.
 
 ---
 

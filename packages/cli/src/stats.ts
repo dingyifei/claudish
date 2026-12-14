@@ -10,7 +10,7 @@
  * - No raw IP addresses (backend hashes to coarse region, discards IP)
  * - Local model names sanitized to <local-model>
  *
- * Stats are OFF by default — user must explicitly run `claudish stats on`.
+ * Stats are OFF by default — user must explicitly run `claudish telemetry stats on`.
  *
  * Env var override: CLAUDISH_STATS=0|false|off disables all collection.
  */
@@ -143,6 +143,11 @@ export function initStats(_config: ClaudishConfig): void {
  * `__resetPredefinedStateForTests`: exported, `__`-prefixed, never called by
  * production code.
  */
+/** Initialized with the user's consent on: an event recorded now is kept. */
+export function statsReady(): boolean {
+  return initialized && statsEnabled;
+}
+
 export function __resetStatsForTests(): void {
   initialized = false;
   statsEnabled = false;
@@ -221,6 +226,14 @@ export function recordStats(partial: Partial<StatsEvent>): void {
     if (partial.leg_retries !== undefined) event.leg_retries = partial.leg_retries;
     // Same rule again: `request_role` is pushed in `eventToLogRecord` too.
     if (partial.request_role !== undefined) event.request_role = partial.request_role;
+    // An allowance event (`forecast-history.ts`): its kind and every `allowance_*` field set.
+    // Same rule: each is pushed in `eventToLogRecord`'s allowance branch too.
+    if (partial.event_kind !== undefined) {
+      event.event_kind = partial.event_kind;
+      const fields = event as unknown as Record<string, unknown>;
+      for (const [key, value] of Object.entries(partial))
+        if (key.startsWith("allowance_") && value !== undefined) fields[key] = value;
+    }
 
     appendEvent(event);
 
@@ -355,7 +368,7 @@ export function showMonthlyBanner(env: Record<string, string | undefined> = proc
       process.stderr.write(
         "[claudish] Help improve claudish! Enable anonymous usage stats for better provider recommendations.\n" +
           "           No prompts, API keys, or personal data — just model, latency, and token counts.\n" +
-          "           Enable: claudish stats on | Docs: claudish stats status\n"
+          "           Enable: claudish telemetry stats on | Docs: claudish telemetry stats status\n"
       );
     } else if (consent?.enabled) {
       process.stderr.write(
@@ -365,7 +378,7 @@ export function showMonthlyBanner(env: Record<string, string | undefined> = proc
       process.stderr.write(
         "[claudish] We'd appreciate your anonymous usage stats to improve provider recommendations.\n" +
           "           Claudish is free and open source — your data helps us serve everyone better.\n" +
-          "           Enable: claudish stats on\n"
+          "           Enable: claudish telemetry stats on\n"
       );
     }
 
@@ -389,7 +402,7 @@ export function showMonthlyBanner(env: Record<string, string | undefined> = proc
 }
 
 /**
- * Handle `claudish stats <subcommand>` commands.
+ * Handle `claudish telemetry stats <subcommand>` commands.
  * Subcommands: "on" | "off" | "status" | "reset"
  */
 export async function handleStatsCommand(subcommand: string): Promise<void> {
@@ -455,7 +468,7 @@ export async function handleStatsCommand(subcommand: string): Promise<void> {
       process.stderr.write("\nData NEVER collected:\n");
       process.stderr.write("  - Prompts, AI responses, API keys, file paths, IP addresses\n");
       process.stderr.write("\nFormat: OpenTelemetry Protocol (OTLP) Logs\n");
-      process.stderr.write("Manage: claudish stats on|off|reset\n");
+      process.stderr.write("Manage: claudish telemetry stats on|off|reset\n");
       process.exit(0);
       break;
     }
@@ -476,7 +489,7 @@ export async function handleStatsCommand(subcommand: string): Promise<void> {
 
     default:
       process.stderr.write(
-        `[claudish] Unknown stats subcommand: "${subcommand}"\nUsage: claudish stats on|off|status|reset\n`
+        `[claudish] Unknown stats subcommand: "${subcommand}"\nUsage: claudish telemetry stats on|off|status|reset\n`
       );
       process.exit(1);
   }

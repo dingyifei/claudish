@@ -47,6 +47,29 @@ export interface AtomicWriteOptions {
   dirMode?: number;
   /** fsync the parent directory after the rename. Defaults to true. */
   fsyncDir?: boolean;
+  /**
+   * Run once the temporary file is written and flushed, immediately before the
+   * rename. A throw publishes nothing: the temporary file is removed and the
+   * error propagates.
+   */
+  beforePublish?: () => void;
+}
+
+/** `writeSync`'s shape: bytes `[offset, offset + length)` of `buf` at the fd's position. */
+export type WriteSyncFn = (fd: number, buf: Buffer, offset: number, length: number) => number;
+
+/**
+ * Every byte of `buf` to `fd`. `writeSync` may write fewer bytes than asked (a signal, a nearly
+ * full disk); the rest is written in further calls. A call that writes nothing throws, so a
+ * truncated temporary file is never renamed over the real one.
+ */
+export function writeAllSync(fd: number, buf: Buffer, write: WriteSyncFn = writeSync): void {
+  let offset = 0;
+  while (offset < buf.length) {
+    const n = write(fd, buf, offset, buf.length - offset);
+    if (!(n > 0)) throw new Error(`wrote ${offset} of ${buf.length} bytes`);
+    offset += n;
+  }
 }
 
 /**
@@ -82,13 +105,14 @@ export function atomicWriteFileSync(
     // readable under its final name.
     const fd = openSync(tmp, "wx", mode);
     try {
-      writeSync(fd, typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data));
+      writeAllSync(fd, typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data));
       // Bytes on the medium before the rename publishes the name.
       fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
     chmodSync(tmp, mode);
+    opts.beforePublish?.();
     renameSync(tmp, path);
   } catch (err) {
     try {

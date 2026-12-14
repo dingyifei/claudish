@@ -16,6 +16,7 @@ import { useBlackboxEnv } from "../test-helpers/blackbox-env.js";
 import {
   FAKE_MODEL,
   MAGMUX_AVAILABLE,
+  MCP_START_HOOK_MS,
   McpServer,
   NO_MAGMUX_MESSAGE,
   type ToolResult,
@@ -40,6 +41,11 @@ const CAPABILITIES = [
   "capture_spans",
   "resize",
   "allowance",
+  "scroll",
+  "transcript",
+  "replay",
+  "view",
+  "allowance-render",
 ];
 const SLOT_STATES = [
   "STARTING",
@@ -85,10 +91,12 @@ const SLOT_ROW_KEYS = [
   "reason_detail",
   "slot",
   "state",
+  "task_type",
   "tokens_in",
   "tokens_out",
   "tool_calls",
   "turns_completed",
+  "view",
 ];
 const SESSION_ROW_KEYS = [
   ...SLOT_ROW_KEYS,
@@ -97,7 +105,7 @@ const SESSION_ROW_KEYS = [
   "session_id",
   "started_at",
 ].sort();
-const CAPTURE_KEYS = ["cols", "cursor", "final", "lines", "rows", "seq"].sort();
+const CAPTURE_KEYS = ["cols", "cursor", "final", "lines", "rows", "seq", "view"].sort();
 const SESSION_CANCEL_KEYS = ["changed", "session_id", "state"];
 
 const keys = (v: unknown): string[] => Object.keys(v as Json).sort();
@@ -116,7 +124,7 @@ beforeEach(async () => {
     env: serverEnv(layout, { CONTRACT_FAKE_MAX_MS: "80000" }),
     cwd: layout.cwd,
   });
-});
+}, MCP_START_HOOK_MS);
 
 afterEach(async () => {
   await server.close();
@@ -198,7 +206,12 @@ async function waitState(id: string, states: string[], timeoutMs = 30_000): Prom
 async function create(args: Json): Promise<string> {
   const created = ok(await server.callTool("create_session", { model: FAKE_MODEL, ...args }));
   expect(keys(created)).toEqual(["session_id", "state"]);
-  expect(created.state).toBe("STARTING");
+  // a session that fails at once names its reason here, not only its state
+  const why =
+    created.state === "STARTING"
+      ? ""
+      : JSON.stringify(await sessionRow(created.session_id as string));
+  expect(created.state, why).toBe("STARTING");
   return created.session_id as string;
 }
 

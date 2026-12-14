@@ -91,9 +91,9 @@ import {
   type AccountRecord,
   type AccountSourceFailure,
   type AccountSourceFailureType,
-  DEFAULT_SWITCH_AT,
   LEGACY_CODEX_ACCOUNT_ID,
   type SubscriptionAccountsConfig,
+  defaultSwitchAtFor,
 } from "./types.js";
 
 /**
@@ -102,7 +102,7 @@ import {
  * because callers already import it from the account list.
  */
 export { LEGACY_CODEX_ACCOUNT_ID };
-/** What `account list` shows for it. */
+/** What `usage` shows for it. */
 export const LEGACY_CODEX_LABEL = "default";
 
 /** How a source read went. The three outcomes that must never collapse. */
@@ -419,13 +419,40 @@ export class AccountRegistry {
     }
   }
 
-  /** Suppressed/explicit pools never depend on an unrelated legacy file. */
+  /**
+   * Suppressed/explicit pools never depend on an unrelated legacy file.
+   *
+   * **While `config.json` is failed and served from its last-known-good copy,
+   * the legacy source is NOT advanced.** Whether the file matters is decided
+   * from that copy, which may predate the legacy file move (MTL-372): 0 rows,
+   * no marker. Re-reading the file then finds it absent (M8 deleted it), and
+   * the snapshot would combine the OLD config with the NEW file state — 0 Codex
+   * accounts and no throw — so availability answers false and the composite
+   * signs the metered api-key half. Instead the legacy copy that was current
+   * with the config copy is served, and the legacy source reports failed: with
+   * no such copy, a Codex snapshot throws `AccountListUnavailableError`, as a
+   * cold failure does. The stamp is cleared so the file is re-read as soon as
+   * the config reads again.
+   */
   private refreshLegacySource(): boolean {
     const entry = this.lastGoodSettings?.["openai-codex"];
     if (entry?.legacyCodexSuppressed || (entry?.accounts.length ?? 0) > 0) {
       this.legacyStatus = { state: "absent", path: this.legacyPath(), ignored: true };
       this.legacyStamp = undefined;
       return false;
+    }
+    if (this.configStatus.state === "failed" && this.lastGoodSettings !== undefined) {
+      const path = this.legacyPath();
+      const detail = "not re-read while the account list config cannot be read";
+      this.legacyStamp = undefined;
+      this.legacyStatus = {
+        state: "failed",
+        error: detail,
+        failure: { source: "legacy", path, type: "io", detail },
+        path,
+        servingLastKnownGood: this.lastGoodLegacy !== undefined,
+      };
+      return true;
     }
     this.refreshLegacy();
     return true;
@@ -484,7 +511,7 @@ export class AccountRegistry {
       if (!entry) continue;
       generation[provider] = entry.generation;
       // A vendor-level `enabled: false` disables the whole pool; the rows are
-      // still listed so `account status` can say WHY nothing is selectable.
+      // still listed so `usage` can say WHY nothing is selectable.
       for (const a of entry.accounts) {
         accounts[provider].push({
           id: a.id,
@@ -495,6 +522,7 @@ export class AccountRegistry {
           enabled: entry.enabled !== false && a.enabled !== false,
           addedAt: a.addedAt,
           legacy: false,
+          ...(a.maxUsageByWindow ? { maxUsageByWindow: { ...a.maxUsageByWindow } } : {}),
         });
       }
     }
@@ -542,15 +570,7 @@ export class AccountRegistry {
 
   /** Confirmed migration-only case; never permits a legacy read on unknown input. */
   isSynthesizedLegacyOnly(): boolean {
-    const snapshot = this.snapshot("openai-codex");
-    const rows = snapshot.accounts["openai-codex"];
-    const entry = snapshot.settings["openai-codex"];
-    return (
-      !entry?.legacyCodexSuppressed &&
-      !entry?.accounts.length &&
-      rows.length === 1 &&
-      rows[0].legacy
-    );
+    return isSynthesizedLegacyOnlySnapshot(this.snapshot("openai-codex"));
   }
 
   /** Every configured account for one provider, in config order. */
@@ -566,24 +586,54 @@ export class AccountRegistry {
     noticeAcceptedAt?: string;
     generation: number;
     strategy: StrategyName;
+    /** The pinned priority order; absent: none pinned (`priority.ts` reads the measured one). */
+    priority?: string[];
   } {
     const entry = this.snapshot(provider).settings[provider];
     return {
-      switchAt: entry?.switchAt ?? DEFAULT_SWITCH_AT,
+      switchAt: entry?.switchAt ?? defaultSwitchAtFor(provider),
       switchAtByWindow: entry?.switchAtByWindow ?? {},
       enabled: entry?.enabled !== false,
       generation: entry?.generation ?? 0,
       strategy: entry?.strategy ?? "sticky",
+      ...(entry?.priority && entry.priority.length > 0 ? { priority: [...entry.priority] } : {}),
       ...(entry?.noticeAcceptedAt ? { noticeAcceptedAt: entry.noticeAcceptedAt } : {}),
     };
   }
 
-  /** Source states, for `account status` — it must be able to SAY "failed". */
+  /** Source states, for `usage` — it must be able to SAY "failed". */
   sources(): { config: SourceStatus; legacy: SourceStatus } {
     this.refreshConfig();
     this.refreshLegacySource();
     return { config: this.configStatus, legacy: this.legacyStatus };
   }
+}
+
+/**
+ * {@link AccountRegistry.isSynthesizedLegacyOnly} on a snapshot the caller
+ * already holds, so a caller that must also check the snapshot's source states
+ * decides both from ONE read.
+ */
+export function isSynthesizedLegacyOnlySnapshot(snapshot: AccountListSnapshot): boolean {
+  const rows = snapshot.accounts["openai-codex"];
+  const entry = snapshot.settings["openai-codex"];
+  return (
+    !entry?.legacyCodexSuppressed && !entry?.accounts.length && rows.length === 1 && rows[0].legacy
+  );
+}
+
+/**
+ * Whether a snapshot is served from a last-known-good copy because a Codex
+ * source read FAILED just now. `snapshot()` does not throw then: it serves the
+ * copy and reports the failure only in the source states. A caller about to do
+ * something irreversible on the strength of "the list still looks the same"
+ * (spend a refresh token, answer a terminal login demand) must check this
+ * first; `invalidate()` clears stamps, not the copy.
+ */
+export function codexSourceFailed(snapshot: AccountListSnapshot): SourceStatus | undefined {
+  if (snapshot.config.state === "failed") return snapshot.config;
+  if (snapshot.legacy.state === "failed") return snapshot.legacy;
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------

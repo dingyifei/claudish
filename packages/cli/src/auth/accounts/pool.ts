@@ -28,19 +28,32 @@
  * an unreadable store becomes a visible failed request instead of an invisible
  * charge. That is the intended direction.
  *
- * ## Nothing here is on the request path in this phase
+ * ## A Claude account is claudish's only while `state.json` says so
  *
- * Phase 1 (phases: ai-docs/architecture/accounts.md) builds the pool and the
- * read-only CLI. No handler, transport or
- * credential half calls `acquire()` yet, so a user with one account sees
- * byte-identical behaviour.
+ * Claude Code may hold a Claude account too. Selection, a lease, an exchange and
+ * the `needsReauth` self-heal each ask `claudeOwnership` first, and an account
+ * claudish does not hold has its token neither read, sent nor refreshed. The one
+ * Claude Code holds can still serve a request that carries its own bearer.
  */
 
 import { classifyConnectionError } from "../../handlers/shared/connection-error.js";
 import { log } from "../../logger.js";
+import { type ItemBinding, claudeCodeItemBinding } from "../claude-code-facts.js";
+import { shellWord } from "./account-label.js";
 import { getAllowanceService, safeRanker } from "./allowance-service.js";
 import type { StrategyName } from "./allowance/types.js";
+import { type ClaudeAccountKey, findClaudeRow, sameClaudeAccount } from "./claude-identity.js";
+import {
+  type Holder,
+  type OwnershipSnapshot,
+  claudeOwnership,
+  mayUseStore,
+  parseItemBinding,
+  sameItemBinding,
+} from "./claude-ownership.js";
 import { exchangeFor } from "./exchange.js";
+import { recordItemLogin } from "./harness-usage/item-login.js";
+import { InboundBindings } from "./inbound-bindings.js";
 import { accountRefreshLockPath } from "./paths.js";
 import {
   type AccountCandidate,
@@ -49,11 +62,23 @@ import {
   type SelectResult,
   blockerFor,
   isReauthRetryDue,
+  isUsageOverThreshold,
   pressure,
   selectAccount,
 } from "./policy.js";
-import { type AccountRegistry, getAccountRegistry } from "./registry.js";
-import { type AccountState, type StateStore, getStateStore } from "./state-store.js";
+import { priorityFor } from "./priority.js";
+import { withRefreshGate } from "./refresh-lock.js";
+import { type AccountRegistry, codexSourceFailed, getAccountRegistry } from "./registry.js";
+import {
+  type AccountState,
+  type FollowState,
+  OwnershipConflictError,
+  type StateDoc,
+  type StateStore,
+  claudeAccountNode,
+  getStateStore,
+} from "./state-store.js";
+import { stickyAccountOf } from "./sticky-account.js";
 import {
   type AccessTokenResult,
   type GetAccessTokenOptions,
@@ -71,7 +96,6 @@ import {
   type AccountsError,
   AllAccountsExhaustedError,
   type AllowanceSelectionHint,
-  DEFAULT_SWITCH_AT,
   NeedsReauthError,
   NoUsableAccountError,
   PersistOutcomeUnknownError,
@@ -79,6 +103,7 @@ import {
   type UsageSnapshot,
   buildExhaustedMessage,
   buildUnusableMessage,
+  defaultSwitchAtFor,
   isAccountsError,
   sameAccount,
 } from "./types.js";
@@ -90,9 +115,35 @@ export interface AccountLease {
   /** From the leased token record, never the config's display identity. */
   accountId?: string;
   selectionContext?: AccountSelectionContext;
-  /** Why the policy chose it — logged, and shown by `account status`. */
+  /** Why the policy chose it — logged, and shown by `usage`. */
   reason: SelectReason;
 }
+
+/** The request's own Claude login bearer, by fingerprint, and the item it comes from. */
+export interface InboundFor {
+  item: ItemBinding;
+  inboundFingerprint: string;
+}
+
+/**
+ * What a native request is handed: one of claudish's own tokens, or its own bearer,
+ * forwarded as it came because the account it belongs to was selected.
+ */
+export type NativeLease =
+  | (AccountLease & { source: "store"; selectionContext: AccountSelectionContext })
+  | {
+      source: "inbound";
+      account: AccountRef;
+      selectionContext: AccountSelectionContext;
+      reason: SelectReason;
+    };
+
+/** What `AccountPool.bindInbound` found out about a bearer. */
+export type InboundBinding =
+  /** The account Claude Code holds in the item, so its requests are pooled from now on. */
+  | { kind: "bound"; account: AccountRef }
+  /** Another account, registered or not. */
+  | { kind: "elsewhere" };
 
 export interface AcquireOptions {
   exclude?: AccountRef[];
@@ -105,6 +156,9 @@ export interface AcquireOptions {
   rejectedAccessToken?: string;
   selectionContext?: AccountSelectionContext;
 }
+
+/** With `inboundFor`, the account that bearer belongs to can serve without a token. */
+type PoolQuery = AcquireOptions & { inboundFor?: InboundFor };
 
 interface PoolEvaluation {
   records: AccountRecord[];
@@ -149,6 +203,159 @@ function tokenOptionsFor(opts: AcquireOptions, reason: SelectReason): GetAccessT
  */
 class AccountChangedDuringLeaseError extends NoUsableAccountError {}
 
+/**
+ * The row was rebound to another STORE only — same id, same identity, still
+ * enabled — while its lease ran: the legacy Codex file moved into the Keychain
+ * (MTL-372). The account still serves, from its new store, so this is
+ * transient (503) for a pin as well: the same-hop retry leases the same id on
+ * the new store and keeps the pin. A terminal 401 here would walk a bare chain
+ * from a live subscription onto a metered hop.
+ */
+class AccountStoreMovedDuringLeaseError extends RefreshUnavailableError {
+  constructor(label: string) {
+    super("account store moved while leasing", `${label} now reads from its new store; retry`);
+  }
+}
+
+/**
+ * The account list could not be read just now, so the registry served its
+ * last-known-good copy, and that copy may predate the legacy file move
+ * (MTL-372). Two leases cannot go on from it:
+ *
+ * - an EMPTY store: the copy may still name the emptied store, so "needs a
+ *   login" (terminal 401, which walks a bare chain to a metered hop) is
+ *   unproven;
+ * - an exchange of a `legacy-codex-file` row: the move may have published the
+ *   Keychain row and crashed before deleting the file, so the file's refresh
+ *   token is the one the Keychain copy also holds. Exchanging it rotates the
+ *   token under a row the list no longer names, and the Keychain copy dies.
+ *
+ * Transient (503), pin included; it is recorded like any unavailable lease, so
+ * an unpinned lease tries the next account. No journal is written and no
+ * exchange is made.
+ */
+class AccountListUnreadableDuringLeaseError extends RefreshUnavailableError {
+  constructor(label: string, configPath: string, what = "its store is empty") {
+    super(
+      "account list could not be read",
+      `${label}: ${what} and ${configPath} could not be read; retry`
+    );
+  }
+}
+
+/** `tryLease`'s answer for an unpinned store-only move: lease the same id again. */
+const STORE_MOVED = Symbol("store-moved");
+
+/**
+ * `tryLease`'s answer when the lease could not even be attempted (an empty
+ * store while the account list cannot be read): blocked for this request, but
+ * no credential was tried, so it is not a re-auth attempt.
+ */
+const NOT_ATTEMPTED = Symbol("not-attempted");
+
+/**
+ * The pool's re-auth attempt stamp per account: one committed value, plus the
+ * stamps of leases still in flight.
+ *
+ * A lease stamps the row before it awaits, so a concurrent request sees the
+ * attempt and the `needsReauth` retry schedule counts it. A lease that turns
+ * out to have tried no credential (a store-only move, an unreadable account
+ * list) withdraws its stamp. Withdrawal removes ONLY that lease's mark: a
+ * saved-and-put-back previous value would, under two overlapping acquires,
+ * put the other lease's in-flight stamp back as if it had been committed, and
+ * a due retry would then read "attempted just now" with nothing attempted.
+ */
+class ReauthAttemptStamps {
+  private readonly committed = new Map<string, number>();
+  private readonly inFlight = new Map<string, Set<{ at: number }>>();
+
+  /** The latest stamp, committed or in flight. */
+  get(id: string): number | undefined {
+    let latest = this.committed.get(id);
+    for (const mark of this.inFlight.get(id) ?? []) {
+      if (latest === undefined || mark.at > latest) latest = mark.at;
+    }
+    return latest;
+  }
+
+  /** Every account's latest stamp, for a request's selection context. */
+  snapshot(): Map<string, number> {
+    const out = new Map<string, number>();
+    for (const id of new Set([...this.committed.keys(), ...this.inFlight.keys()])) {
+      const at = this.get(id);
+      if (at !== undefined) out.set(id, at);
+    }
+    return out;
+  }
+
+  /** Stamp a lease in flight; it settles exactly once, by `commit` or `restore`. */
+  begin(id: string, at: number): { commit: () => void; restore: () => void } {
+    const mark = { at };
+    let marks = this.inFlight.get(id);
+    if (!marks) {
+      marks = new Set();
+      this.inFlight.set(id, marks);
+    }
+    marks.add(mark);
+    /** False when `clear` already dropped the mark. */
+    const withdraw = (): boolean => {
+      const current = this.inFlight.get(id);
+      if (!current?.delete(mark)) return false;
+      if (current.size === 0) this.inFlight.delete(id);
+      return true;
+    };
+    return {
+      commit: () => {
+        if (!withdraw()) return;
+        const previous = this.committed.get(id);
+        if (previous === undefined || at > previous) this.committed.set(id, at);
+      },
+      restore: () => {
+        withdraw();
+      },
+    };
+  }
+
+  /**
+   * A healed mark: its retry clock is gone, committed and in flight. A lease
+   * still in flight then settles without stamping, as it did when the stamp
+   * was a plain map entry deleted under it.
+   */
+  clear(id: string): void {
+    this.committed.delete(id);
+    this.inFlight.delete(id);
+  }
+}
+
+/** The vendor account a row is bound to, as one string: a Claude login is account and organization. */
+function vendorAccountKey(record: AccountRecord): string {
+  return record.provider === "native-anthropic"
+    ? `${record.identity.accountUuid ?? ""}/${record.identity.organizationUuid ?? ""}`
+    : (record.identity.chatgptAccountId ?? "");
+}
+
+/** Both rows name the same vendor account, which a login to another account changes. */
+function sameVendorAccount(a: AccountRecord, b: AccountRecord): boolean {
+  return a.provider === "native-anthropic"
+    ? sameClaudeAccount(a.identity, b.identity) ||
+        (a.identity.accountUuid === undefined && b.identity.accountUuid === undefined)
+    : a.identity.chatgptAccountId === b.identity.chatgptAccountId;
+}
+
+/**
+ * Is `current` the same live account as `leased`, rebound only to another store?
+ * Disabled, removed and identity-changed rows are not: those stay terminal for a pin.
+ */
+function isStoreOnlyMove(leased: AccountRecord, current: AccountRecord | undefined): boolean {
+  return (
+    current !== undefined &&
+    current.id === leased.id &&
+    current.enabled &&
+    current.store !== leased.store &&
+    sameVendorAccount(current, leased)
+  );
+}
+
 function leaseFailureBlocker(ref: AccountRef, err: unknown): AccountBlocker | null {
   if (err instanceof AccountChangedDuringLeaseError) {
     return {
@@ -170,7 +377,13 @@ function leaseFailureBlocker(ref: AccountRef, err: unknown): AccountBlocker | nu
     };
   }
   if (err instanceof RefreshUnavailableError) {
-    return { kind: "unavailable", ref, reason: err.reason, upstreamStatus: err.upstreamStatus };
+    return {
+      kind: "unavailable",
+      ref,
+      reason: err.reason,
+      upstreamStatus: err.upstreamStatus,
+      ...(err.detail ? { detail: err.detail } : {}),
+    };
   }
   if (err instanceof PersistOutcomeUnknownError) {
     return {
@@ -183,7 +396,7 @@ function leaseFailureBlocker(ref: AccountRef, err: unknown): AccountBlocker | nu
   return null;
 }
 
-/** One row of `account list` / `account status`. */
+/** One row of `usage`. */
 export interface AccountDescription {
   ref: AccountRef;
   record: AccountRecord;
@@ -196,6 +409,8 @@ export interface AccountDescription {
   eligible: boolean;
   blocker: AccountBlocker | null;
   store: string;
+  /** Who holds it. Claude accounts only. */
+  holder?: Holder;
 }
 
 export interface PoolDescription {
@@ -205,11 +420,22 @@ export interface PoolDescription {
   switchAtByWindow: Record<string, number>;
   /** The selection strategy in config (`sticky` when unset), allowance §2.5. */
   strategy: StrategyName;
+  /** The order selection fills accounts in (`priority.ts`: pinned, else measured); absent: config order. */
+  priority?: readonly string[];
+  /** The order is the user's pin. */
+  priorityPinned?: boolean;
   poolEnabled: boolean;
   /** Selection-relevant state updates this process could not persist. */
   dropped: readonly { field: string; account: string; reason: string }[];
-  /** Account-list source states — `account status` must be able to SAY "failed". */
+  /** Account-list source states — `usage` must be able to SAY "failed". */
   sources: ReturnType<AccountRegistry["sources"]>;
+  /** What an unknown holder's remedy depends on. Claude accounts only. */
+  ownership?: {
+    statePath: string;
+    failure?: OwnershipSnapshot["failure"];
+    /** Claude Code holds one of the rows in the item it uses here. */
+    heldHere: boolean;
+  };
 }
 
 export interface AccountPoolOptions {
@@ -229,7 +455,14 @@ function vendorName(provider: AccountProvider): string {
 /** The command that re-logs in one account, named in the pinned message. */
 function loginCommandFor(ref: AccountRef): string {
   const vendor = ref.provider === "openai-codex" ? "codex" : "claude";
-  return `claudish account login ${vendor} ${ref.label}`;
+  return `claudish login ${vendor} ${shellWord(ref.label)}`;
+}
+
+/** No ownership changes under an open handoff but the handoff's own. */
+function refuseOpenHandoff(doc: StateDoc): void {
+  if (doc.handoff !== undefined && doc.handoff !== null) {
+    throw new OwnershipConflictError("a handoff is open");
+  }
 }
 
 /** Selection-observation bugs are never a newly metered unknown auth failure. */
@@ -250,9 +483,11 @@ export class AccountPool {
   private readonly env: NodeJS.ProcessEnv;
   private readonly managers = new Map<string, TokenManager>();
   /** Last refresh attempt per account, for the `needsReauth` retry schedule. */
-  private readonly lastReauthAttempt = new Map<string, number>();
+  private readonly lastReauthAttempt = new ReauthAttemptStamps();
   /** The last failed lease per account, which deprioritises it for a while. */
   private readonly leaseFailures = new Map<string, AccountLeaseFailure>();
+  /** The Claude login bearers this process has met. */
+  private readonly inboundBindings = new InboundBindings();
 
   constructor(provider: AccountProvider, opts: AccountPoolOptions = {}) {
     this.provider = provider;
@@ -293,7 +528,7 @@ export class AccountPool {
       provider: this.provider,
       failed: new Map(),
       leaseFailures: new Map(this.leaseFailures),
-      reauthAttempts: new Map(this.lastReauthAttempt),
+      reauthAttempts: this.lastReauthAttempt.snapshot(),
     };
     if (allowance && this.allowanceStrategyOn()) {
       try {
@@ -315,18 +550,300 @@ export class AccountPool {
     }
   }
 
+  // -- who holds a Claude account ------------------------------------------
+
+  private ownership(force: boolean): OwnershipSnapshot {
+    const snapshot = this.state.ownershipSnapshot({ force });
+    this.inboundBindings.learn(snapshot);
+    return snapshot;
+  }
+
+  /** May claudish use its own copy of this account? Always, for a Codex account. */
+  private ownedByClaudish(ref: AccountRef, force: boolean): boolean {
+    return (
+      this.provider !== "native-anthropic" ||
+      mayUseStore(claudeOwnership(this.ownership(force), ref))
+    );
+  }
+
+  /**
+   * The access token of row `id`, for a read of that account's own usage: its
+   * stored login through its token manager (a refresh included), only while
+   * claudish holds it. Ownership is read before the store, so a row Claude Code
+   * holds, or whose holder is unknown, is answered null with its store untouched.
+   * Changes nothing about selection: no active account, no lease failure.
+   */
+  async ownAccessToken(id: string): Promise<string | null> {
+    const record = this.accounts().find((a) => a.id === id);
+    if (!record) return null;
+    const ref = this.refOf(record);
+    if (!this.ownedByClaudish(ref, true)) return null;
+    const token = await this.managerFor(record).getAccessToken(ref);
+    return this.ownedByClaudish(ref, true) ? token.accessToken : null;
+  }
+
+  /** The one row Claude Code holds in `item`; none when several say so. */
+  private heldRow(
+    records: AccountRecord[],
+    snapshot: OwnershipSnapshot,
+    item: ItemBinding
+  ): AccountRecord | null {
+    const held = records.filter((record) => {
+      const holder = claudeOwnership(snapshot, this.refOf(record));
+      return holder.kind === "claude-code" && sameItemBinding(holder.item, item);
+    });
+    return held.length === 1 ? (held[0] as AccountRecord) : null;
+  }
+
+  /** The held row the bearer is known to belong to. */
+  private servableRow(
+    records: AccountRecord[],
+    snapshot: OwnershipSnapshot,
+    inboundFor: InboundFor
+  ): AccountRecord | null {
+    const row = this.heldRow(records, snapshot, inboundFor.item);
+    if (!row) return null;
+    const account = this.inboundBindings.accountOf(inboundFor.inboundFingerprint);
+    return account === row.id ? row : null;
+  }
+
+  /**
+   * The rows and their owners, or null when the pool takes no part in a native
+   * request: no row, disabled, or either document unreadable. The request then
+   * goes out on the user's own login, so unreadable never means another payer.
+   */
+  private nativePool(
+    force: boolean
+  ): { records: AccountRecord[]; snapshot: OwnershipSnapshot } | null {
+    let list: ReturnType<AccountRegistry["snapshot"]>;
+    try {
+      list = this.registry.snapshot(this.provider);
+    } catch {
+      return null;
+    }
+    const records = list.accounts[this.provider];
+    if (list.config.state === "failed" || records.length === 0) return null;
+    if (list.settings[this.provider]?.enabled === false) return null;
+    const snapshot = this.ownership(force);
+    return snapshot.readable ? { records, snapshot } : null;
+  }
+
+  /** The account a bearer is attributed to: the one Claude Code holds in its item. */
+  attributeInbound(inboundFor: InboundFor): AccountRef | null {
+    const native = this.nativePool(false);
+    const row = native && this.servableRow(native.records, native.snapshot, inboundFor);
+    if (!row) return null;
+    // Which account the item held at this request, for the transcript feeder.
+    recordItemLogin({
+      binding: inboundFor.item,
+      accountId: row.id,
+      cause: "inbound",
+      env: this.env,
+    });
+    return this.refOf(row);
+  }
+
+  /**
+   * The account a bearer is known to belong to, held or not: bound in this
+   * process or named by `state.json`. Null when nothing is known.
+   */
+  boundAccountOf(inboundFor: InboundFor): string | null {
+    const native = this.nativePool(false);
+    if (!native) return null;
+    return this.inboundBindings.accountOf(inboundFor.inboundFingerprint) ?? null;
+  }
+
+  /** The follow fields of `state.json`, from a cached read; null when it cannot be read. */
+  followState(): FollowState | null {
+    const followed = this.state.followSnapshot({ force: false });
+    if (!followed.readable) return null;
+    const { readable: _readable, ...state } = followed;
+    return state;
+  }
+
+  /**
+   * What the automatic follow reads about the account list and the state, from
+   * cached reads: the follow setting, the number of accounts, H's exhaustion and
+   * the follow fields. Null when either document cannot be read.
+   */
+  nativeFollowFacts(held: AccountRef): {
+    setting: "on" | "off" | undefined;
+    accounts: number;
+    heldExhaustedUntil: number | undefined;
+    /** H's latest usage reading: its own maximum and a 100% window are read on it. */
+    heldUsage: UsageSnapshot | null;
+    /** H's own maximum per window slot, when it has one. */
+    heldMaxUsageByWindow: Record<string, number> | undefined;
+    /** The pool's switch-at values as configured (not defaulted): H is spent at them too. */
+    shared: { switchAt?: number; switchAtByWindow?: Record<string, number> };
+    state: FollowState;
+    /** The order the rule fills: pinned, else measured, else config order. */
+    priority: readonly string[];
+    /** An account's latest usage reading: its weekly refill places it in the switching order. */
+    usageOf(id: string): UsageSnapshot | null;
+  } | null {
+    const native = this.nativePool(false);
+    const state = this.followState();
+    if (!native || !state) return null;
+    let setting: "on" | "off" | undefined;
+    let shared: { switchAt?: number; switchAtByWindow?: Record<string, number> } = {};
+    let priority: readonly string[] | undefined;
+    try {
+      const entry = this.registry.snapshot(this.provider).settings[this.provider];
+      setting = entry?.follow;
+      priority = priorityFor(this.provider, entry?.priority, this.env);
+      shared = {
+        ...(entry?.switchAt !== undefined ? { switchAt: entry.switchAt } : {}),
+        ...(entry?.switchAtByWindow ? { switchAtByWindow: entry.switchAtByWindow } : {}),
+      };
+    } catch {
+      return null;
+    }
+    const heldState = this.state.stateFor(held).state;
+    return {
+      setting,
+      accounts: native.records.length,
+      heldExhaustedUntil: heldState.exhaustedUntil,
+      heldUsage: heldState.usage ?? null,
+      heldMaxUsageByWindow: native.records.find((record) => record.id === held.id)
+        ?.maxUsageByWindow,
+      shared,
+      state,
+      priority: priority ?? native.records.map((record) => record.id),
+      usageOf: (id) =>
+        this.state.stateFor({ provider: this.provider, id, label: id }).state.usage ?? null,
+    };
+  }
+
+  /**
+   * May a native lease still sign, right before its request goes out? A store
+   * lease was decided on who held its account when it was selected; the
+   * selection then awaited, and an ownership commit in that time (a switch of
+   * another Claude Code's login to it) leaves the copy Claude Code's. So the
+   * owners are read again from disk, and the row must still be configured as
+   * leased. An inbound lease signs with the request's own bearer: always.
+   */
+  nativeLeaseHeld(lease: NativeLease): boolean {
+    if (lease.source === "inbound") return true;
+    let rows: AccountRecord[];
+    try {
+      rows = this.accounts();
+    } catch {
+      return false;
+    }
+    const row = rows.find((record) => record.id === lease.account.id);
+    return row?.enabled === true && this.ownedByClaudish(lease.account, true);
+  }
+
+  /**
+   * Should the account of this bearer be read now? True starts the attempt, which
+   * `endInboundBind` ends. One per bearer, and none while a handoff is open.
+   */
+  beginInboundBind(inboundFor: InboundFor): boolean {
+    const native = this.nativePool(false);
+    if (!native || native.snapshot.handoff) return false;
+    return this.inboundBindings.begin(inboundFor.inboundFingerprint, this.now());
+  }
+
+  endInboundBind(inboundFor: InboundFor, succeeded: boolean): void {
+    this.inboundBindings.end(inboundFor.inboundFingerprint, succeeded, this.now());
+  }
+
+  /**
+   * Record that the bearer belongs to the login `key` (account and organization).
+   *
+   * The account held in the item: the bearer is bound to it. Another registered
+   * account that claudish held: Claude Code was signed in to it, so it stops being
+   * claudish's, under its refresh gate. Any other: kept in this process only.
+   * Throws when a commit did not land.
+   */
+  async bindInbound(inboundFor: InboundFor, key: ClaudeAccountKey): Promise<InboundBinding> {
+    const native = this.nativePool(true);
+    if (!native || native.snapshot.handoff) {
+      throw new OwnershipConflictError("the accounts changed while it was read");
+    }
+    const { records, snapshot } = native;
+    const { item, inboundFingerprint } = inboundFor;
+    const row = findClaudeRow(records, key);
+    if (!row) {
+      this.inboundBindings.remember(inboundFingerprint, null);
+      return { kind: "elsewhere" };
+    }
+    const ref = this.refOf(row);
+    if (claudeOwnership(snapshot, ref).kind !== "claude-code") {
+      await this.giveUpRow(row, snapshot.accounts[row.id]?.owner, inboundFingerprint);
+      this.inboundBindings.remember(inboundFingerprint, row.id);
+      return { kind: "elsewhere" };
+    }
+    const held = this.heldRow(records, snapshot, item);
+    if (held?.id === row.id) {
+      await this.state.commitOwnership((doc) => {
+        refuseOpenHandoff(doc);
+        const node = claudeAccountNode(doc, row.id);
+        const current = parseItemBinding(node.heldItem);
+        if (node.owner !== "claude-code" || !current || !sameItemBinding(current, item)) {
+          throw new OwnershipConflictError(`${row.label} is no longer held by Claude Code`);
+        }
+        node.boundAccess = inboundFingerprint;
+      });
+    }
+    this.inboundBindings.remember(inboundFingerprint, row.id);
+    return held?.id === row.id ? { kind: "bound", account: ref } : { kind: "elsewhere" };
+  }
+
+  /** Claude Code is signed in to a row claudish held: nobody is known to hold it now. */
+  private async giveUpRow(
+    row: AccountRecord,
+    owner: AccountState["owner"],
+    inboundFingerprint: string
+  ): Promise<void> {
+    await withRefreshGate(
+      row.provider,
+      row.id,
+      () =>
+        this.state.commitOwnership((doc) => {
+          refuseOpenHandoff(doc);
+          const node = claudeAccountNode(doc, row.id);
+          if (node.owner !== owner) {
+            throw new OwnershipConflictError(`the owner of ${row.label} changed`);
+          }
+          node.owner = undefined;
+          node.heldItem = undefined;
+          node.boundAccess = inboundFingerprint;
+        }),
+      { path: accountRefreshLockPath(row, this.env) }
+    );
+  }
+
   /** One registry read, one shared-state read, one evaluation time. No token I/O. */
-  private evaluate(opts: AcquireOptions, context: AccountSelectionContext): PoolEvaluation {
+  private evaluate(opts: PoolQuery, context: AccountSelectionContext): PoolEvaluation {
     try {
       if (context.provider !== this.provider)
         throw new Error("selection context belongs to another claudish provider");
       const snapshot = this.registry.snapshot(this.provider);
       const records = snapshot.accounts[this.provider];
       const settings = snapshot.settings[this.provider];
+      const priority = priorityFor(this.provider, settings?.priority, this.env);
       const now = this.now();
       const read = this.state.read();
       const providerState = read.state.providers[this.provider];
+      const ownership = this.provider === "native-anthropic" ? this.ownership(false) : null;
+      const servable =
+        ownership && opts.inboundFor ? this.servableRow(records, ownership, opts.inboundFor) : null;
+      // The sticky account (`stickyAccountOf`): the Claude pool's active one while it served
+      // recently, else the account this request's own login is spending. Codex: `active`.
+      const sticky =
+        this.provider === "native-anthropic"
+          ? stickyAccountOf({
+              active: providerState?.active ?? null,
+              activeAt: providerState?.activeAt ?? null,
+              spending: null,
+              held: servable?.id ?? null,
+              now,
+            })
+          : (providerState?.active ?? null);
       const candidates = records.map((record, order) => {
+        const holder = ownership && claudeOwnership(ownership, this.refOf(record));
         const state = providerState?.accounts[record.id] ?? {};
         const retryDue = isReauthRetryDue(
           state.needsReauth,
@@ -340,20 +857,26 @@ export class AccountPool {
           enabled: record.enabled,
           usage: state.usage ?? null,
           usageFailed: read.kind === "failed",
-          isActive: providerState?.active === record.id,
+          isActive: sticky !== null && sticky === record.id,
           exhaustedUntil: state.exhaustedUntil,
           exhaustedEstimated: state.exhaustedEstimated,
           needsReauth: state.needsReauth && !retryDue ? state.needsReauth : null,
           recentCredentialFailure:
             failure !== undefined && now - failure.at < LEASE_FAILURE_DEPRIORITIZE_MS,
+          ...(holder?.kind === "claude-code" ? { heldByClaudeCode: true } : {}),
+          ...(holder?.kind === "unknown" ? { ownershipUnknown: holder.reason } : {}),
+          ...(servable?.id === record.id ? { servableByInbound: true } : {}),
+          ...(record.maxUsageByWindow ? { maxUsageByWindow: record.maxUsageByWindow } : {}),
         } satisfies AccountCandidate;
       });
       const options: SelectOptions = {
         now,
-        switchAt: settings?.switchAt ?? DEFAULT_SWITCH_AT,
+        switchAt: settings?.switchAt ?? defaultSwitchAtFor(this.provider),
         switchAtByWindow: settings?.switchAtByWindow ?? {},
         exclude: [...(opts.exclude ?? []), ...Array.from(context.failed.values(), (b) => b.ref)],
         ...(opts.pin ? { pin: opts.pin } : {}),
+        ...(priority && !opts.pin ? { priority } : {}),
+        ...(this.provider === "native-anthropic" ? { stayWhenAllOver: true } : {}),
       };
       // The allowance model (§2.3). Absent `strategy` or `sticky` adds nothing,
       // so `selectAccount` runs the same code path as before the model existed.
@@ -372,7 +895,7 @@ export class AccountPool {
   }
 
   /** Read-only capacity query. Never leases, heals, refreshes or writes active. */
-  errorIfNoEligible(opts: AcquireOptions = {}): AccountsError | null {
+  errorIfNoEligible(opts: PoolQuery = {}): AccountsError | null {
     try {
       const context = opts.selectionContext ?? this.createSelectionContext();
       const evaluation = this.evaluate(opts, context);
@@ -413,8 +936,13 @@ export class AccountPool {
    * because that capacity returns on a clock and the chain should advance with
    * the cost warning). A disabled, logged-out or transiently unavailable pool
    * never says "usage limit".
+   *
+   * With `inboundFor`, the account that bearer belongs to is a candidate too. Its
+   * lease takes no token: the request keeps its own bearer.
    */
-  async acquire(opts: AcquireOptions = {}): Promise<AccountLease> {
+  async acquire(opts: AcquireOptions & { inboundFor: InboundFor }): Promise<NativeLease>;
+  async acquire(opts?: AcquireOptions & { inboundFor?: undefined }): Promise<AccountLease>;
+  async acquire(opts: PoolQuery = {}): Promise<AccountLease | NativeLease> {
     const context = opts.selectionContext ?? this.createSelectionContext();
     // Check exact pins before any heal can read another account's store.
     let evaluation = this.evaluate(opts, context);
@@ -422,10 +950,15 @@ export class AccountPool {
       throw this.acquireNoEligibleError(evaluation, context, opts);
     await this.healReauthMarks(context, opts.pin);
     evaluation = this.evaluate(opts, context);
-    // One bounded pass, including removals between selection and lease.
+    // One bounded pass, including removals between selection and lease. A
+    // store-only move (the legacy file move, MTL-372) does not spend that
+    // budget: it has its own, because each row can move at most once.
     const attempts = evaluation.records.length + 1;
+    let storeMovesLeft = evaluation.records.length + 1;
+    let fresh = true;
     for (let attempt = 0; attempt < attempts; attempt++) {
-      if (attempt > 0) evaluation = this.evaluate(opts, context);
+      if (!fresh) evaluation = this.evaluate(opts, context);
+      fresh = false;
       const selection = evaluation.selection;
       if (selection.kind === "none") throw this.acquireNoEligibleError(evaluation, context, opts);
       const { candidate, reason } = selection;
@@ -442,37 +975,29 @@ export class AccountPool {
         continue;
       }
       const at = this.now();
-      this.lastReauthAttempt.set(record.id, at);
-      context.reauthAttempts.set(record.id, at);
-      const token = await this.tryLease(record, opts, reason, context);
-      if (!token) continue;
-      // A lease may await a refresh. Removal/disable/rebinding during that await
-      // cannot publish an artifact or move active back to the old account.
-      const stillConfigured = this.accounts().some(
-        (a) => a.id === record.id && a.enabled && a.store === record.store
-      );
-      if (!stillConfigured) {
-        context.failed.set(record.id, {
-          kind: "unavailable",
-          ref: candidate.ref,
-          reason: "account changed while leasing",
-          upstreamStatus: 503,
-        });
-        if (opts.pin)
-          throw new NoUsableAccountError(
-            `Pinned ${vendorName(this.provider)} account ${record.label} changed while leasing.`
-          );
-        continue;
+      let token: AccessTokenResult | null = null;
+      if (!candidate.servableByInbound) {
+        const step = await this.leaseStep(record, candidate.ref, reason, at, context, opts);
+        if (step === STORE_MOVED) {
+          if (storeMovesLeft-- > 0) attempt--;
+          continue;
+        }
+        if (!step) continue;
+        token = step;
+        this.leaseFailures.delete(record.id);
+        context.leaseFailures.delete(record.id);
       }
-      this.leaseFailures.delete(record.id);
-      context.leaseFailures.delete(record.id);
       // Only successful leases may change stickiness; capacity queries never do.
       // Under the allowance model a threaded request keeps its stickiness in the
       // service's thread map instead, so two threads on different accounts do
       // not rewrite `active` on alternate requests (§2.3).
       const threadKey = evaluation.ranked ? (context.allowance?.threadKey ?? null) : null;
-      if (!candidate.isActive && !threadKey) {
-        await this.state.setActive(this.provider, record.id, this.state.activeId(this.provider));
+      if (!threadKey) {
+        const recorded = this.state.activeId(this.provider);
+        // A new sticky account is written (with its `activeAt`); the same one only stamps the
+        // time, carried by the next write.
+        if (recorded !== record.id) await this.state.setActive(this.provider, record.id, recorded);
+        else this.state.touchActive(this.provider, record.id, at);
       }
       if (evaluation.ranked) {
         if (selection.reverted !== undefined)
@@ -486,11 +1011,12 @@ export class AccountPool {
         }
       }
       log(`[accounts] ${this.provider}: selected ${record.label} (${reason})`);
+      const lease = { account: candidate.ref, reason, selectionContext: context };
+      if (!token) return { ...lease, source: "inbound" };
       return {
-        account: candidate.ref,
+        ...lease,
+        ...(opts.inboundFor ? { source: "store" as const } : {}),
         accessToken: token.accessToken,
-        reason,
-        selectionContext: context,
         ...(token.record.accountId ? { accountId: token.record.accountId } : {}),
       };
     }
@@ -520,17 +1046,210 @@ export class AccountPool {
     return error;
   }
 
+  /**
+   * A lease whose row changed after its token was read. Throws for a pin;
+   * otherwise the caller's loop re-evaluates.
+   *
+   * A store-only rebind (the legacy file move, MTL-372) is not a failure of
+   * this account: nothing is recorded, so the next pass leases the same id from
+   * its new store, and a pin answers transient (503) so its same-hop retry does
+   * the same. Anything else is recorded as unavailable for this request, and a
+   * pin on it cannot serve, which is terminal.
+   */
+  private noteLeaseChanged(
+    record: AccountRecord,
+    ref: AccountRef,
+    rows: AccountRecord[],
+    context: AccountSelectionContext,
+    opts: AcquireOptions
+  ): boolean {
+    if (
+      isStoreOnlyMove(
+        record,
+        rows.find((a) => a.id === record.id)
+      )
+    ) {
+      if (opts.pin) throw new AccountStoreMovedDuringLeaseError(record.label);
+      log(
+        `[accounts] ${this.provider}: ${record.label} moved store while leasing; leasing it again`
+      );
+      return true;
+    }
+    context.failed.set(record.id, {
+      kind: "unavailable",
+      ref,
+      reason: "account changed while leasing",
+      upstreamStatus: 503,
+    });
+    if (opts.pin)
+      throw new NoUsableAccountError(
+        `Pinned ${vendorName(this.provider)} account ${record.label} changed while leasing.`
+      );
+    return false;
+  }
+
+  /**
+   * One lease of `record` for `acquire`'s loop, with the row re-checked after
+   * the await: a token, `null` (try the next pass) or `STORE_MOVED`.
+   *
+   * The lease is stamped as the row's re-auth attempt first. A store-only move
+   * (the legacy file move, MTL-372) leased nothing and tried no credential, so
+   * the stamp is restored: left in place, a due `needsReauth` retry reads
+   * "attempted just now" on the next pass (and, through the pool's map, on the
+   * next request) and blocks the rebound row, and a single-account pool
+   * answers a terminal NeedsReauthError. A pinned move throws transient after
+   * the same restore. An empty store while the account list cannot be read
+   * (`AccountListUnreadableDuringLeaseError`) tried no credential either, so it
+   * restores the stamp too, pinned or not; its unavailable blocker stays for
+   * this request.
+   */
+  private async leaseStep(
+    record: AccountRecord,
+    ref: AccountRef,
+    reason: SelectReason,
+    at: number,
+    context: AccountSelectionContext,
+    opts: AcquireOptions
+  ): Promise<AccessTokenResult | typeof STORE_MOVED | null> {
+    const stamps = this.stampReauthAttempt(record.id, at, context);
+    let restored = false;
+    const restore = () => {
+      restored = true;
+      stamps.restore();
+    };
+    try {
+      const token = await this.tryLease(record, opts, reason, context);
+      if (token === STORE_MOVED) {
+        restore();
+        return STORE_MOVED;
+      }
+      if (token === NOT_ATTEMPTED) {
+        restore();
+        return null;
+      }
+      if (!token) return null;
+      // A lease may await a refresh. Removal/disable/rebinding during that await
+      // cannot publish an artifact or move active back to the old account.
+      const rows = this.accounts();
+      const stillConfigured = rows.some(
+        (a) => a.id === record.id && a.enabled && a.store === record.store
+      );
+      if (stillConfigured) {
+        if (this.ownedByClaudish(ref, false)) return token;
+        // Claude Code took the account while the token was read: drop the token.
+        // The next pass reads who holds it, so nothing is recorded against it.
+        restore();
+        if (opts.pin) {
+          throw new NoUsableAccountError(
+            `Pinned ${vendorName(this.provider)} account ${record.label} is no longer held by claudish.`
+          );
+        }
+        return null;
+      }
+      if (!this.noteLeaseChanged(record, ref, rows, context, opts)) return null;
+      restore();
+      return STORE_MOVED;
+    } catch (err) {
+      if (
+        err instanceof AccountStoreMovedDuringLeaseError ||
+        err instanceof AccountListUnreadableDuringLeaseError
+      ) {
+        restore();
+      }
+      throw err;
+    } finally {
+      if (!restored) stamps.commit();
+    }
+  }
+
+  /**
+   * Stamp a lease as this row's re-auth attempt, in the pool and the request
+   * context, and hand back how to settle it. A pass that turns out to be a
+   * store-only move, or an empty store under an unreadable list, attempted
+   * nothing, so `leaseStep` restores both; every other pass commits. See
+   * {@link ReauthAttemptStamps} for why the pool's stamp is withdrawn, not
+   * put back.
+   */
+  private stampReauthAttempt(
+    id: string,
+    at: number,
+    context: AccountSelectionContext
+  ): { restore: () => void; commit: () => void } {
+    // The pool's stamp is shared by overlapping acquires, so it is tentative
+    // until the lease settles and a restore removes only its own mark. The
+    // request's map belongs to one acquire, whose passes run one at a time.
+    const pool = this.lastReauthAttempt.begin(id, at);
+    const request = context.reauthAttempts.get(id);
+    context.reauthAttempts.set(id, at);
+    return {
+      restore: () => {
+        pool.restore();
+        if (request === undefined) context.reauthAttempts.delete(id);
+        else context.reauthAttempts.set(id, request);
+      },
+      commit: () => pool.commit(),
+    };
+  }
+
+  /**
+   * A lease failure that tried no credential, so it is not this account's
+   * failure: `STORE_MOVED` or `NOT_ATTEMPTED` (unpinned), a rethrow (pinned),
+   * or `undefined` for every other error.
+   *
+   * - A store-only rebind: recorded, it would exclude the rebound row for this
+   *   request and deprioritise it for LEASE_FAILURE_DEPRIORITIZE_MS. Unpinned,
+   *   the next pass leases it again.
+   * - An empty store while the list cannot be read: unavailable for THIS
+   *   request, but not a lease failure that deprioritises the row, and (in
+   *   `leaseStep`) not a re-auth attempt.
+   */
+  private unattemptedLease(
+    record: AccountRecord,
+    ref: AccountRef,
+    reason: SelectReason,
+    context: AccountSelectionContext,
+    err: unknown
+  ): typeof STORE_MOVED | typeof NOT_ATTEMPTED | undefined {
+    if (err instanceof AccountStoreMovedDuringLeaseError) {
+      if (reason === "pinned") throw err;
+      log(
+        `[accounts] ${this.provider}: ${record.label} moved store while leasing; leasing it again`
+      );
+      return STORE_MOVED;
+    }
+    if (!(err instanceof AccountListUnreadableDuringLeaseError)) return undefined;
+    context.failed.set(record.id, {
+      kind: "unavailable",
+      ref,
+      reason: err.reason,
+      upstreamStatus: err.upstreamStatus,
+    });
+    if (reason === "pinned") throw err;
+    log(
+      `[accounts] ${this.provider}: ${record.label}'s account list could not be read; trying the next account`
+    );
+    return NOT_ATTEMPTED;
+  }
+
+  /**
+   * One lease attempt. `STORE_MOVED` when the row was rebound to another store
+   * only (unpinned); `NOT_ATTEMPTED` when the account list could not be read
+   * (unpinned, blocked for this request). A pin rethrows both as transient
+   * after the caller restores its re-auth stamp.
+   */
   private async tryLease(
     record: AccountRecord,
     opts: AcquireOptions,
     reason: SelectReason,
     context: AccountSelectionContext
-  ): Promise<AccessTokenResult | null> {
+  ): Promise<AccessTokenResult | typeof STORE_MOVED | typeof NOT_ATTEMPTED | null> {
     const ref = this.refOf(record);
     try {
       return await this.managerFor(record).getAccessToken(ref, tokenOptionsFor(opts, reason));
     } catch (err) {
       if (classifyConnectionError(err)) throw err;
+      const unattempted = this.unattemptedLease(record, ref, reason, context, err);
+      if (unattempted) return unattempted;
       const blocker = leaseFailureBlocker(ref, err);
       if (!blocker) throw err;
       const evidence = { at: this.now(), blocker };
@@ -538,8 +1257,12 @@ export class AccountPool {
       context.leaseFailures.set(record.id, evidence);
       context.failed.set(record.id, blocker);
       if (reason === "pinned") throw err;
+      const cause =
+        blocker.kind === "unavailable" && blocker.detail
+          ? `: ${blocker.reason} (${blocker.detail})`
+          : "";
       log(
-        `[accounts] ${this.provider}: ${record.label} could not be leased (${blocker.kind}); trying the next account`
+        `[accounts] ${this.provider}: ${record.label} could not be leased (${blocker.kind}${cause}); trying the next account`
       );
       return null;
     }
@@ -556,8 +1279,8 @@ export class AccountPool {
    * cleared and is a candidate on THIS request. Same material: nothing changes,
    * and the retry schedule decides.
    *
-   * Token material is read only for MARKED accounts, so an unmarked pool reads
-   * exactly what it read before. Never throws (see `healNeedsReauth`), apart
+   * Token material is read only for MARKED accounts claudish holds, so an unmarked
+   * pool reads exactly what it read before. Never throws (see `healNeedsReauth`), apart
    * from an unreadable account list, which the lease loop would raise anyway.
    */
   private async healReauthMarks(context: AccountSelectionContext, pin?: AccountRef): Promise<void> {
@@ -565,9 +1288,20 @@ export class AccountPool {
       const ref = this.refOf(record);
       if (!record.enabled || (pin && !sameAccount(pin, ref))) continue;
       if (!this.state.stateFor(ref).state.needsReauth) continue;
-      if (await this.managerFor(record).healNeedsReauth(ref)) {
+      if (!this.ownedByClaudish(ref, false)) continue;
+      let healed = await this.managerFor(record).healNeedsReauth(ref);
+      if (!healed) {
+        // The old store may have read empty because the row was just rebound
+        // to another store (the legacy file move, MTL-372): the material is in
+        // the new store, so ask it too.
+        const current = this.accounts().find((a) => a.id === record.id);
+        if (current && isStoreOnlyMove(record, current)) {
+          healed = await this.managerFor(current).healNeedsReauth(this.refOf(current));
+        }
+      }
+      if (healed) {
         // The retry clock belonged to the mark just cleared.
-        this.lastReauthAttempt.delete(record.id);
+        this.lastReauthAttempt.clear(record.id);
         context.reauthAttempts.delete(record.id);
       }
     }
@@ -597,7 +1331,8 @@ export class AccountPool {
             ? "no longer configured."
             : !pinned.enabled
               ? "disabled."
-              : "excluded for this request."),
+              : (blockers.find((b) => b.kind === "unavailable")?.reason ??
+                "excluded for this request.")),
         blockers
       );
     }
@@ -622,6 +1357,13 @@ export class AccountPool {
     for (const [id, blocker] of failed) {
       if (pin && !sameAccount(pin, blocker.ref)) continue;
       if (!candidates.some((c) => c.ref.id === id)) blockers.push(blocker);
+    }
+    // The rule itself chose none (every account over its switch-at, none able to stay): its own
+    // blockers name the accounts it held back, each with the reset that frees it.
+    if (evaluation.selection.kind === "none") {
+      for (const b of evaluation.selection.blockers) {
+        if (!blockers.some((x) => x.ref.id === b.ref.id)) blockers.push(b);
+      }
     }
     const vendor = vendorName(this.provider);
     const input = { vendor, total: records.length, blockers, now, loginCommand: loginCommandFor };
@@ -648,34 +1390,71 @@ export class AccountPool {
     return new NoUsableAccountError(buildUnusableMessage(input), blockers);
   }
 
+  /** The token manager's `validateAccount` for one leased row. */
+  private validateLeasedRow(
+    record: AccountRecord,
+    phase: "before-exchange" | "before-persist" | "store-empty"
+  ): void {
+    // Two answers re-read the list for real, because the registry re-reads only
+    // on a stat-stamp change and `chmod 000` or an EMFILE on an unchanged file
+    // would otherwise keep reporting "present": an empty store, about to become
+    // a terminal login demand, and an exchange of the legacy file's token, which
+    // a published move may have handed to the Keychain row (R4-2).
+    const legacyExchange = phase === "before-exchange" && record.store === "legacy-codex-file";
+    const reread = phase === "store-empty" || legacyExchange;
+    if (reread) this.registry.invalidate();
+    let snapshot: ReturnType<AccountRegistry["snapshot"]>;
+    try {
+      snapshot = this.registry.snapshot(this.provider);
+    } catch (err) {
+      // After the vendor rotated, an unreadable list is not a removal.
+      if (phase === "before-persist") return;
+      throw err;
+    }
+    // A source read failing: the snapshot is the last-known-good copy, which
+    // still names this store even if the move rebound the row. Transient (503)
+    // for these two answers only: elsewhere a stale list keeps serving as
+    // designed, and `before-persist` (the vendor already rotated) must persist.
+    const failedSource = reread ? this.failedSourceOf(snapshot) : undefined;
+    if (failedSource) {
+      throw new AccountListUnreadableDuringLeaseError(
+        record.label,
+        failedSource.path,
+        legacyExchange ? "its legacy file token is about to be exchanged" : "its store is empty"
+      );
+    }
+    const current = snapshot.accounts[this.provider].find((row) => row.id === record.id);
+    // Only the store changed (the legacy file move published): transient, pin
+    // included. Removed, disabled or re-identified rows stay terminal.
+    if (isStoreOnlyMove(record, current)) throw new AccountStoreMovedDuringLeaseError(record.label);
+    const rebound =
+      !current || current.store !== record.store || !sameVendorAccount(current, record);
+    if (rebound || (phase !== "before-persist" && !current.enabled)) {
+      throw new AccountChangedDuringLeaseError(
+        `Account ${record.label} was removed, disabled or rebound during refresh.`
+      );
+    }
+    // Not before the persist: by then the vendor has rotated the token.
+    if (phase !== "before-persist" && !this.ownedByClaudish(this.refOf(record), true)) {
+      throw new RefreshUnavailableError("not held by claudish", record.label);
+    }
+  }
+
+  /** The source this provider's list depends on that failed just now, if any. */
+  private failedSourceOf(snapshot: ReturnType<AccountRegistry["snapshot"]>) {
+    if (this.provider === "openai-codex") return codexSourceFailed(snapshot);
+    return snapshot.config.state === "failed" ? snapshot.config : undefined;
+  }
+
   private managerFor(record: AccountRecord): TokenManager {
-    const key = `${record.id}:${record.store}:${record.identity.chatgptAccountId ?? ""}`;
+    const key = `${record.id}:${record.store}:${vendorAccountKey(record)}`;
     const existing = this.managers.get(key);
     if (existing) return existing;
     const manager = new TokenManager({
       store: this.storeFactory(record),
       exchange: exchangeFor(this.provider),
       lockPathFor: () => accountRefreshLockPath(record, this.env),
-      validateAccount: (_ref, phase) => {
-        let rows: AccountRecord[];
-        try {
-          rows = this.registry.snapshot(this.provider).accounts[this.provider];
-        } catch (err) {
-          // After the vendor rotated, an unreadable list is not a removal.
-          if (phase === "before-persist") return;
-          throw err;
-        }
-        const current = rows.find((row) => row.id === record.id);
-        const rebound =
-          !current ||
-          current.store !== record.store ||
-          current.identity.chatgptAccountId !== record.identity.chatgptAccountId;
-        if (rebound || (phase === "before-exchange" && !current.enabled)) {
-          throw new AccountChangedDuringLeaseError(
-            `Account ${record.label} was removed, disabled or rebound during refresh.`
-          );
-        }
-      },
+      validateAccount: (_ref, phase) => this.validateLeasedRow(record, phase),
       state: this.state,
       now: this.now,
       env: this.env,
@@ -687,7 +1466,7 @@ export class AccountPool {
   /**
    * Record what a request learned about an account.
    *
-   * Errors are logged and surfaced through `account status` rather than
+   * Errors are logged and surfaced through `usage` rather than
    * swallowed: routing this through `capturePlanUsage`, whose body discards every
    * error as non-fatal, would make a failed `state.json` write invisible — and an
    * exhaustion that was never recorded is an account that gets picked again on
@@ -724,10 +1503,15 @@ export class AccountPool {
     this.state.noteOutcomeFailure(ref);
   }
 
+  /** A vendor reading shows the window has room again: drop the exhaustion mark. */
+  async clearExhausted(ref: AccountRef): Promise<boolean> {
+    return this.state.clearExhausted(ref);
+  }
+
   async report(
     ref: AccountRef,
     outcome: AccountOutcome,
-    context?: { requestId: string; observedAt: number }
+    context?: { requestId: string; observedAt: number; leaseSource?: "store" | "inbound" }
   ): Promise<void> {
     try {
       switch (outcome.kind) {
@@ -738,11 +1522,16 @@ export class AccountPool {
               this.state.noteSuccessfulUsage(ref, outcome.usage.observedAt);
             let selectionRelevant = true;
             try {
-              selectionRelevant = this.crossesThreshold(outcome.usage);
+              selectionRelevant = this.crossesThreshold(outcome.usage, ref);
             } catch {
               // Configuration failure must not discard a response observation.
             }
             await this.state.recordUsage(ref, outcome.usage, { selectionRelevant });
+            // A Claude usage read is the model's only reading of an account no
+            // request through claudish touched: it goes into the ledger too.
+            if (outcome.kind === "usage" && this.provider === "native-anthropic") {
+              getAllowanceService().recordSnapshot(this.provider, ref.id, outcome.usage);
+            }
           }
           break;
         case "quota":
@@ -769,8 +1558,20 @@ export class AccountPool {
           // this path only records that a request saw the condition.
           log(`[accounts] ${ref.label}: reported needs-reauth (${outcome.reason})`);
           break;
-        case "http-error":
         case "auth-failed":
+          log(`[accounts] ${ref.label}: ${outcome.kind}`);
+          if (this.provider === "native-anthropic" && context?.leaseSource !== "inbound") {
+            this.leaseFailures.set(ref.id, {
+              at: this.now(),
+              blocker: {
+                kind: "unavailable",
+                ref,
+                reason: `Anthropic answered ${outcome.status} to its stored login`,
+              },
+            });
+          }
+          break;
+        case "http-error":
         case "transport-error":
           log(`[accounts] ${ref.label}: ${outcome.kind}`);
           break;
@@ -781,20 +1582,28 @@ export class AccountPool {
     }
   }
 
-  /** Does this reading put any window at or past its threshold? */
-  private crossesThreshold(usage: UsageSnapshot): boolean {
+  /**
+   * Does this reading put any window at or past its threshold? The account's
+   * own maximum for a window, when it has one, is that window's threshold.
+   */
+  private crossesThreshold(usage: UsageSnapshot, ref: AccountRef): boolean {
     const settings = this.settings();
-    return usage.windows.some(
-      (w) => w.usedFraction >= (settings.switchAtByWindow[w.slot] ?? settings.switchAt)
-    );
+    const own = this.accounts().find((record) => record.id === ref.id)?.maxUsageByWindow;
+    return isUsageOverThreshold(usage, this.now(), {
+      ...settings,
+      ...(own ? { maxUsageByWindow: own } : {}),
+    });
   }
 
-  /** Everything `account list` / `account status` renders. Read-only. */
+  /** Everything `usage` renders. Read-only. */
   describe(): PoolDescription {
     const settings = this.settings();
+    const describedPriority = priorityFor(this.provider, settings.priority, this.env);
     const evaluation = this.evaluate({}, this.createSelectionContext());
     const { candidates, records, options: selectOpts } = evaluation;
     const { now } = selectOpts;
+    const ownership = this.provider === "native-anthropic" ? this.ownership(false) : null;
+    const item = ownership && claudeCodeItemBinding(this.env);
 
     const accounts: AccountDescription[] = candidates.map((candidate, i) => {
       const record = records[i] as AccountRecord;
@@ -813,6 +1622,7 @@ export class AccountPool {
         eligible: blocker === null,
         blocker,
         store: this.storeFactory(record).describe(),
+        ...(ownership ? { holder: claudeOwnership(ownership, candidate.ref) } : {}),
       };
     });
 
@@ -822,9 +1632,23 @@ export class AccountPool {
       switchAt: settings.switchAt,
       switchAtByWindow: settings.switchAtByWindow,
       strategy: settings.strategy,
+      ...(describedPriority ? { priority: describedPriority } : {}),
+      ...(settings.priority ? { priorityPinned: true } : {}),
       poolEnabled: settings.enabled,
       dropped: this.state.dropped(),
       sources: this.registry.sources(),
+      ...(ownership
+        ? {
+            ownership: {
+              statePath: this.state.path(),
+              ...(ownership.failure ? { failure: ownership.failure } : {}),
+              heldHere: accounts.some(
+                ({ holder }) =>
+                  item && holder?.kind === "claude-code" && sameItemBinding(holder.item, item)
+              ),
+            },
+          }
+        : {}),
     };
   }
 }

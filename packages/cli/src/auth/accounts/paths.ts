@@ -7,6 +7,8 @@
  * ~/.claudish/accounts/locks/<provider>/<id>.lock          the refresh gate
  * ~/.claudish/accounts/tokens/<provider>/<id>.json   (0600) the file token store
  * ~/.claudish/accounts/usage/{raw,hourly}/<day>.jsonl (0600) the usage ledger
+ * ~/.claudish/accounts/usage/usage.db                (0600) the SQLite store derived from it
+ * ~/.claudish/accounts/usage/latest-forecast.json    (0600) the background forecast
  * ~/.claudish/accounts/allowance-alerts.json         (0600) shared allowance alert memory
  * ~/.claudish/codex-oauth.json                             the LEGACY Codex account
  * ~/.claudish/config.json                                  the account list (no secrets)
@@ -123,6 +125,16 @@ export function usageRawDir(env: NodeJS.ProcessEnv = process.env): string {
   return join(usageDir(env), "raw");
 }
 
+/** `usage/usage.db`: the SQLite store derived from the ledger (`usage-store/`). */
+export function usageStorePath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(usageDir(env), "usage.db");
+}
+
+/** `usage/latest-forecast.json`: the background forecast the auto-switch screen reads. */
+export function latestForecastPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(usageDir(env), "latest-forecast.json");
+}
+
 /** `usage/hourly/`, one rollup per closed UTC day. */
 export function usageHourlyDir(env: NodeJS.ProcessEnv = process.env): string {
   return join(usageDir(env), "hourly");
@@ -152,6 +164,16 @@ export function usageHourlyPath(day: string, env: NodeJS.ProcessEnv = process.en
 /** The compaction lock: a try-lock, never waited on. */
 export function usageCompactLockPath(env: NodeJS.ProcessEnv = process.env): string {
   return join(usageDir(env), "compact.lock");
+}
+
+/** The transcript feeder's byte cursors, keyed by a hash of each transcript's path. */
+export function harnessCursorPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(usageDir(env), "harness-cursor.json");
+}
+
+/** The transcript feeder's lock: one feeder at a time across processes, waited on 200 ms. */
+export function harnessFeedLockPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(usageDir(env), "harness-feed.lock");
 }
 
 /** The shared alert memory and the announced transition ids (allowance §2.4). */
@@ -213,8 +235,10 @@ export function accountTokenPath(
 /**
  * The legacy single-account Codex credential file.
  *
- * Left exactly where it is. It is the entire migration base — every current
- * single-account Codex user — and moving it would log all of them out.
+ * Its PATH never changes: renaming it would log every legacy user out. On a
+ * Keychain platform its CONTENT is moved into the Keychain account store and
+ * the file deleted (MTL-372, `management.ts` `moveLegacyLogin`); where there is
+ * no Keychain it stays the legacy login.
  */
 export function legacyCodexCredentialsPath(env: NodeJS.ProcessEnv = process.env): string {
   return join(claudishHome(env), "codex-oauth.json");

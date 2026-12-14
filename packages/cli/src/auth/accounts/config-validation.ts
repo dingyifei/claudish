@@ -1,4 +1,5 @@
 import { CodexWindowSlotSchema, SubscriptionAccountsSchema } from "../../config-schema.js";
+import { CLAUDE_USAGE_WINDOWS } from "../claude-code-facts.js";
 import {
   ACCOUNT_ID_PATTERN,
   ACCOUNT_LABEL_PATTERN,
@@ -22,6 +23,20 @@ function fieldPath(segments: readonly PropertyKey[]): string {
 
 const ANTHROPIC_WINDOW_NAME = /^[a-z0-9!#$%&'*+.^_`|~-]+$/;
 
+/** The window slots a Claude account's own maximum may name: the plan's windows. */
+const CLAUDE_MAXIMUM_SLOTS: readonly string[] = Object.values(CLAUDE_USAGE_WINDOWS).map(
+  (w) => w.slot
+);
+
+/** Claude accounts take only the sticky strategy (priority fill, no ranker). */
+function checkClaudeEntry(entry: SubscriptionAccountsEntry): void {
+  if (entry.strategy !== undefined && entry.strategy !== "sticky") {
+    throw new Error(
+      `${fieldPath(["native-anthropic", "strategy"])}: Claude accounts take only the sticky strategy`
+    );
+  }
+}
+
 function checkEntryInvariants(provider: AccountProvider, entry: SubscriptionAccountsEntry): void {
   const ids = new Map<string, number>();
   const labels = new Map<string, number>();
@@ -42,6 +57,20 @@ function checkEntryInvariants(provider: AccountProvider, entry: SubscriptionAcco
       if (first !== undefined) throw new Error(`${at(field)}: duplicates accounts[${first}]`);
       seen.set(value, i);
     }
+    if (account.maxUsageByWindow !== undefined) {
+      if (provider !== "native-anthropic") {
+        throw new Error(`${at("maxUsageByWindow")}: only Claude accounts have a maximum`);
+      }
+      for (const [slot, value] of Object.entries(account.maxUsageByWindow)) {
+        const path = fieldPath([provider, "accounts", i, "maxUsageByWindow", slot]);
+        if (!CLAUDE_MAXIMUM_SLOTS.includes(slot)) {
+          throw new Error(`${path}: not a usage window (${CLAUDE_MAXIMUM_SLOTS.join(", ")})`);
+        }
+        if (!(value > 0 && value <= 1)) {
+          throw new Error(`${path}: a maximum is a fraction above 0 and at most 1`);
+        }
+      }
+    }
     if (account.store === "legacy-codex-file") {
       if (provider !== "openai-codex") {
         throw new Error(`${at("store")}: the legacy store is the Codex credential file`);
@@ -56,6 +85,12 @@ function checkEntryInvariants(provider: AccountProvider, entry: SubscriptionAcco
         );
     }
   });
+  if (provider === "native-anthropic") checkClaudeEntry(entry);
+  if (provider !== "native-anthropic" && entry.follow !== undefined) {
+    throw new Error(
+      `${fieldPath([provider, "follow"])}: only Claude accounts follow Claude Code's login`
+    );
+  }
   if (provider !== "openai-codex" && entry.legacyCodexSuppressed !== undefined) {
     throw new Error(
       `${fieldPath([provider, "legacyCodexSuppressed"])}: only Codex has a legacy credential file`

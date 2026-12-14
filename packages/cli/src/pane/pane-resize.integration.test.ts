@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
+  MCP_START_HOOK_MS,
   McpServer,
   type ToolResult,
   paneOrphans,
@@ -123,7 +124,7 @@ describe.skipIf(!RESIZE_AVAILABLE)("pane resize through MCP (requires magmux res
       env: serverEnv(layout, { CONTRACT_FAKE_MAX_MS: "120000" }),
       cwd: layout.cwd,
     });
-  });
+  }, MCP_START_HOOK_MS);
   afterEach(async () => {
     try {
       await server?.close();
@@ -262,11 +263,23 @@ describe.skipIf(!RESIZE_AVAILABLE)("pane resize through MCP (requires magmux res
         { what: "stable resized screen", timeoutMs: 10_000, intervalMs: 100 }
       );
       const r = await resize(id, 100, 40);
-      expect(r).toMatchObject({ cols: 100, rows: 40, changed: false, seq: stable.seq });
+      expect(r).toMatchObject({
+        cols: 100,
+        rows: 40,
+        changed: false,
+        seq: stable.seq,
+        view: {
+          holder: "claude_code",
+          label: "Claude Code",
+          since: expect.any(String),
+          claim_id: expect.any(String),
+        },
+      });
       expect(await call("capture_session", { session_id: id, since_seq: stable.seq })).toEqual({
         unchanged: true,
         seq: stable.seq,
         final: false,
+        view: r.view,
       });
     },
     T_TEST

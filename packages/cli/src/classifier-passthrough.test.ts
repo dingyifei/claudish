@@ -12,7 +12,6 @@ const emptyEnv: NodeJS.ProcessEnv = {};
 // The literal of last resort. Named once here so these tests assert the
 // RESOLUTION ORDER rather than re-pinning the model id the feature stopped
 // hardcoding — see the catalog test below for the proof it is genuinely derived.
-const FALLBACK = "claude-sonnet-5";
 
 describe("isNativeClaudeModelId", () => {
   test("accepts real Anthropic ids", () => {
@@ -61,56 +60,19 @@ describe("resolveClassifierModel — resolution order", () => {
   test("3a. a NON-sonnet role mapping is rejected, not used", () => {
     // Mapping the sonnet role to Opus is legal; running the classifier on Opus
     // would be needlessly slow and expensive, so the tier is skipped.
-    expect(resolveClassifierModel({ modelSonnet: "claude-opus-4-8" }, emptyEnv)).toBe(FALLBACK);
+    expect(resolveClassifierModel({ modelSonnet: "claude-opus-4-8" }, emptyEnv)).toBeUndefined();
   });
 
   test("3b. a foreign-provider role mapping is rejected", () => {
-    expect(resolveClassifierModel({ modelSonnet: "cx@gpt-5.6-terra" }, emptyEnv)).toBe(FALLBACK);
+    expect(resolveClassifierModel({ modelSonnet: "cx@gpt-5.6-terra" }, emptyEnv)).toBeUndefined();
   });
 
   test("3c. Claude Code's internal alias is rejected", () => {
-    expect(resolveClassifierModel({ modelSonnet: "internal" }, emptyEnv)).toBe(FALLBACK);
+    expect(resolveClassifierModel({ modelSonnet: "internal" }, emptyEnv)).toBeUndefined();
   });
 
-  test("5. falls back to the literal when nothing else resolves", () => {
-    expect(resolveClassifierModel({}, emptyEnv)).toBe(FALLBACK);
-  });
-});
-
-describe("resolveClassifierModel — catalog tier", () => {
-  test("4. resolves the catalog's sonnet-latest pointer, whatever it points at", () => {
-    // The test that actually demonstrates de-pinning: the catalog names a model
-    // id that is NOT the hardcoded fallback, and resolution follows it. If this
-    // returned the literal, the "derive it" fix would be cosmetic.
-    const model = resolveClassifierModel({}, emptyEnv, {
-      lookupAlias: (alias) =>
-        alias === "~anthropic/claude-sonnet-latest"
-          ? { modelId: "claude-sonnet-9-from-catalog" }
-          : null,
-    });
-    expect(model).toBe("claude-sonnet-9-from-catalog");
-  });
-
-  test("an explicit flag still outranks the catalog", () => {
-    const model = resolveClassifierModel({ classifierModel: "claude-sonnet-4-6" }, emptyEnv, {
-      lookupAlias: () => ({ modelId: "claude-sonnet-9-from-catalog" }),
-    });
-    expect(model).toBe("claude-sonnet-4-6");
-  });
-
-  test("a malformed catalog cache falls through instead of throwing", () => {
-    // Catalog entries are cast, not validated, so a structurally bad cache makes
-    // the lookup throw. A corrupt cache must never block launch.
-    const model = resolveClassifierModel({}, emptyEnv, {
-      lookupAlias: () => {
-        throw new TypeError("entry.aliases is not iterable");
-      },
-    });
-    expect(model).toBe(FALLBACK);
-  });
-
-  test("an empty catalog result falls through to the literal", () => {
-    expect(resolveClassifierModel({}, emptyEnv, { lookupAlias: () => null })).toBe(FALLBACK);
+  test("4. names no model when nothing else resolves (the proxy reads the catalog per request)", () => {
+    expect(resolveClassifierModel({}, emptyEnv)).toBeUndefined();
   });
 });
 
@@ -168,13 +130,37 @@ describe("rewriteClassifierForNative", () => {
 
 describe("resolveClassifierConfig — enablement", () => {
   test("default OFF when nothing is set", () => {
-    expect(resolveClassifierConfig({}, emptyEnv).enabled).toBe(false);
+    const r = resolveClassifierConfig({}, emptyEnv);
+    expect(r.enabled).toBe(false);
+    expect(r.model).toBeUndefined();
   });
 
-  test("--classifier-provider anthropic enables it", () => {
-    expect(resolveClassifierConfig({ classifierProvider: "anthropic" }, emptyEnv).enabled).toBe(
-      true
+  test("--classifier-provider anthropic enables and names no model", () => {
+    const r = resolveClassifierConfig({ classifierProvider: "anthropic" }, emptyEnv);
+    expect(r).toEqual({ enabled: true, model: undefined });
+  });
+
+  test("--classifier-model enables and sets the model", () => {
+    const r = resolveClassifierConfig({ classifierModel: "claude-3-5-haiku" }, emptyEnv);
+    expect(r).toEqual({ enabled: true, model: "claude-3-5-haiku" });
+  });
+
+  test("CLAUDISH_CLASSIFIER_PROVIDER=anthropic enables via env", () => {
+    const r = resolveClassifierConfig({}, { CLAUDISH_CLASSIFIER_PROVIDER: "anthropic" });
+    expect(r).toEqual({ enabled: true, model: undefined });
+  });
+
+  test("CLAUDISH_CLASSIFIER_MODEL enables via env and sets the model", () => {
+    const r = resolveClassifierConfig({}, { CLAUDISH_CLASSIFIER_MODEL: "claude-sonnet-5-env" });
+    expect(r).toEqual({ enabled: true, model: "claude-sonnet-5-env" });
+  });
+
+  test("flag model wins over env model", () => {
+    const r = resolveClassifierConfig(
+      { classifierModel: "flag-model" },
+      { CLAUDISH_CLASSIFIER_MODEL: "env-model", CLAUDISH_CLASSIFIER_PROVIDER: "anthropic" }
     );
+    expect(r).toEqual({ enabled: true, model: "flag-model" });
   });
 
   test("--classifier-model enables it and sets the model", () => {
@@ -189,6 +175,14 @@ describe("resolveClassifierConfig — enablement", () => {
     expect(
       resolveClassifierConfig({}, { CLAUDISH_CLASSIFIER_MODEL: "claude-sonnet-4-6" }).enabled
     ).toBe(true);
+  });
+
+  test("a blank model names no model and does not enable", () => {
+    const r = resolveClassifierConfig(
+      { classifierModel: "  " },
+      { CLAUDISH_CLASSIFIER_MODEL: " " }
+    );
+    expect(r).toEqual({ enabled: false, model: undefined });
   });
 
   test("a non-anthropic provider value does not enable on its own", () => {

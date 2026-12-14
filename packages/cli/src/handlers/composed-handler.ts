@@ -42,7 +42,12 @@ import {
   RefreshUnavailableError,
   isAccountsError,
 } from "../auth/accounts/errors.js";
-import { planClassOf } from "../auth/accounts/ledger/ledger-row.js";
+import {
+  SINGLE_LOGIN_ACCOUNT_ID,
+  type SingleLoginLedgerProvider,
+  isSingleLoginLedgerProvider,
+  planClassOf,
+} from "../auth/accounts/ledger/ledger-row.js";
 import {
   type AccountOutcomeFold,
   codexQuotaOutcome,
@@ -95,8 +100,11 @@ import {
   truncateContent,
 } from "../logger.js";
 import { deepMergeParams } from "../model-params.js";
+import { getCodexModelInfo } from "../providers/codex-models-discovery.js";
+import { CODEX_SERVICE_TIER_POINTER, decideCodexSpeed } from "../providers/codex-service-tier.js";
 import type { ResolvedConnection } from "../providers/connection-resolver.js";
 import type { WireHeader } from "../providers/connection-wire.js";
+import { hasProviderPrefix } from "../providers/model-parser.js";
 import { describeSiblingKeys, getProviderByName } from "../providers/provider-definitions.js";
 import { isTerminal429 } from "../providers/transport/openai.js";
 import { wireMarkerContext } from "../providers/wire-markers.js";
@@ -104,10 +112,12 @@ import {
   type WireChoices,
   type WireMode,
   type WireSpeed,
+  applyWireSpeed,
   mergeWireHeaders,
   recoverBorrowedWireFields,
   shapeRequestFromWire,
   wireChoicesFromClaudeRequest,
+  wireSpeedOffered,
 } from "../providers/wire-request.js";
 import { recoveryClock } from "../recovery/clock.js";
 import {
@@ -169,8 +179,16 @@ import {
   classifyConnectionError,
 } from "./shared/connection-error.js";
 import { sniffDevinStreamHead } from "./shared/devin-stream-head-sniffer.js";
+import {
+  identityHeadFor,
+  keepsClaudeIdentity,
+  scrubHarnessIdentity,
+} from "./shared/format/identity-filter.js";
+import { inlineSystemAsUserText } from "./shared/format/inline-system.js";
+import { removeProviderRefusedText } from "./shared/format/provider-refused-text.js";
+import { aliasToolsForProvider } from "./shared/format/tool-name-alias.js";
+import { toolReferencesAsText } from "./shared/format/tool-reference-text.js";
 import { hasActionableLink, hasModelUnsupportedWording } from "./shared/model-unsupported.js";
-import { filterIdentity } from "./shared/openai-compat.js";
 import { hasPlanLimitWording, isQuotaExhaustionError } from "./shared/quota-exhaustion.js";
 import { connectionFaultHeaders, recoveryHoldHeaders } from "./shared/recovery-marker.js";
 import {
@@ -178,6 +196,7 @@ import {
   type RequestBilling,
   isSubscriptionProvider,
 } from "./shared/remote-provider-types.js";
+import { firstInWindow } from "./shared/repeat-window.js";
 import {
   CONTEXT_OVERFLOW_PHRASE,
   isContextOverflowError,
@@ -293,6 +312,12 @@ interface LedgerDraft {
   finalInput: number;
   /** Set when the answer is a stream: how the stream ended, read once its body ends. */
   streamOutcome?: () => ResponseOutcome;
+  /**
+   * The request was signed for a single-login provider of the account verb
+   * table: one row for its one account is due once the request is over.
+   * `written` once it is.
+   */
+  singleLogin?: { provider: SingleLoginLedgerProvider; written: boolean };
   /** Ends this request's in-flight mark in the allowance service; idempotent. */
   releaseFlight: () => void;
 }
@@ -303,6 +328,36 @@ function startAllowanceFlight(): () => void {
     return getAllowanceService().requestStarted();
   } catch {
     return () => {};
+  }
+}
+
+/**
+ * Replaces each image or document part of the given types with a text part at
+ * the same position, then collapses a message left with a single text part to
+ * that string. Parts nested in a `tool_result` part's `content` array are
+ * replaced the same way, and that array stays an array; a string
+ * `tool_result` content is left alone. Removing the parts instead would leave
+ * an image-only message or tool result empty, which providers reject with a
+ * 400; the placeholder keeps the request valid and tells the model an
+ * attachment was there.
+ */
+function replaceUnsupportedParts(messages: any[], types: readonly string[]): void {
+  const replacePart = (part: any): any => {
+    if (part?.type === "tool_result" && Array.isArray(part.content)) {
+      return { ...part, content: part.content.map(replacePart) };
+    }
+    if (!types.includes(part?.type)) return part;
+    const kind = part.type === "document" ? "document" : "image";
+    return { type: "text", text: `[${kind} omitted: this model does not accept ${kind} input]` };
+  };
+  for (const msg of messages) {
+    if (!Array.isArray(msg.content)) continue;
+    msg.content = msg.content.map(replacePart);
+    if (msg.content.length === 1 && msg.content[0].type === "text") {
+      msg.content = msg.content[0].text;
+    } else if (msg.content.length === 0) {
+      msg.content = "";
+    }
   }
 }
 
@@ -402,6 +457,14 @@ export interface ComposedHandlerOptions {
   requestRole?: "advisor";
 }
 
+/** Target models whose ignored Claude Code `/fast` was already reported on stderr. */
+const fastIgnoredNoticed = new Set<string>();
+
+/** Test seam: forget which ignored `/fast` requests were reported. */
+export function _resetFastIgnoredNotices(): void {
+  fastIgnoredNoticed.clear();
+}
+
 export class ComposedHandler implements ModelHandler {
   private provider: ProviderTransport;
   /** The dialect resolved for this model, or the OpenAI-shaped default. */
@@ -414,8 +477,9 @@ export class ComposedHandler implements ModelHandler {
   private targetModel: string;
   /**
    * Bare model name (e.g. "glm-4.7"), provider prefix stripped. Used for model identity:
-   * dialect selection, catalog lookup, raw-hook routing, context tracking. Never contains '@'.
-   * @invariant !bareModelName.includes("@")
+   * dialect selection, catalog lookup, raw-hook routing, context tracking. Never carries a
+   * `provider@` prefix; a leading '@' is part of the id (OpenRouter presets: "@preset/name").
+   * @invariant !/^[^@]+@/.test(bareModelName)
    */
   private readonly bareModelName: string;
   private options: ComposedHandlerOptions;
@@ -436,13 +500,14 @@ export class ComposedHandler implements ModelHandler {
     port: number,
     options: ComposedHandlerOptions = {}
   ) {
-    // Enforce the bare-name invariant — modelName must not contain provider routing
-    // syntax. This prevents #102-class bugs where a routed string leaks into dialect
-    // selection (e.g. "zai@glm-4.7" falsely matching GLMModelDialect via the "@glm"
-    // substring). Callers must strip the provider prefix before passing modelName.
-    if (modelName.includes("@")) {
+    // Enforce the bare-name invariant — modelName must not carry a `provider@` prefix.
+    // This prevents #102-class bugs where a routed string leaks into dialect selection
+    // (e.g. "zai@glm-4.7" falsely matching GLMModelDialect via the "@glm" substring).
+    // A leading '@' has no provider before it and is part of the id itself
+    // (OpenRouter presets such as "@preset/name").
+    if (hasProviderPrefix(modelName)) {
       throw new Error(
-        `ComposedHandler: modelName must not contain '@' (got "${modelName}"). Strip the provider routing prefix before passing modelName. If you need the full routed form, pass it as targetModel.`
+        `ComposedHandler: modelName must not contain a provider prefix (got "${modelName}"). Strip the provider routing prefix before passing modelName. If you need the full routed form, pass it as targetModel.`
       );
     }
 
@@ -519,6 +584,9 @@ export class ComposedHandler implements ModelHandler {
       )) {
         (dialect as BaseAPIFormat).setEffortOverride(options.effortOverride);
       }
+      // A transport that carries the level outside the body (Antigravity puts it
+      // in the model id) takes the same pin.
+      this.provider.setEffortOverride?.(options.effortOverride);
       log(
         `[ComposedHandler] --effort ${options.effortOverride} pinned for ${this.targetModel} (catalog clamp skipped)`
       );
@@ -726,6 +794,32 @@ export class ComposedHandler implements ModelHandler {
         ? binding?.auth?.arm === "oauth"
         : isSubscriptionProvider(name),
     };
+  }
+
+  /** The connection a `[Wire]` log line is about: route binding and wire id. */
+  private wireWhere(): string {
+    const connection = this.options.connection;
+    return `${connection?.route.routeId}/${connection?.route.routeProfileId} · ${connection?.externalModelId}`;
+  }
+
+  /**
+   * Tell the user, once per model per process, that Claude Code's `/fast` was
+   * not sent because the request is metered. Only stderr can say it: the
+   * request itself succeeds at standard speed. `"catalog"`: the connection
+   * offers the speed, so `#fast` sends it at the metered price. `"codex"`: the
+   * speed comes from a subscription account's dynamic models catalog, so
+   * `#fast` would be refused; only a subscription-signed request gets it.
+   */
+  private noticeFastIgnored(source: "catalog" | "codex"): void {
+    if (fastIgnoredNoticed.has(this.targetModel)) return;
+    fastIgnoredNoticed.add(this.targetModel);
+    const advice =
+      source === "catalog"
+        ? "the fast tier is billed at a higher per-token price. Add #fast to the model spec to send it anyway."
+        : "the Codex fast tier is sent only on a request signed by a Codex subscription account.";
+    logStderr(
+      `${this.targetModel}: Claude Code /fast ignored, the request is metered and ${advice}`
+    );
   }
 
   /**
@@ -1306,7 +1400,8 @@ export class ComposedHandler implements ModelHandler {
    * with no attempt (not the subscription arm) is returned untouched.
    */
   private settleLedger(response: Response, ledger: LedgerDraft): Response {
-    if (ledger.attempts.every((a) => a.written)) {
+    const singleLoginDue = ledger.singleLogin !== undefined && !ledger.singleLogin.written;
+    if (ledger.attempts.every((a) => a.written) && !singleLoginDue) {
       this.settleAllowance(ledger);
       return response;
     }
@@ -1333,10 +1428,31 @@ export class ComposedHandler implements ModelHandler {
         attempt.outcome = isLast ? lastOutcome : "error";
         this.recordLedgerAttempt(ledger, attempt, isLast);
       }
+      this.recordSingleLogin(ledger, lastOutcome);
     } catch {
       // The ledger is observational.
     }
     this.settleAllowance(ledger);
+  }
+
+  /** The one row of a request a single login signed, with its billed tokens; once. */
+  private recordSingleLogin(ledger: LedgerDraft, outcome: ResponseOutcome): void {
+    const single = ledger.singleLogin;
+    if (!single || single.written) return;
+    single.written = true;
+    getAllowanceService().recordHistory({
+      provider: single.provider,
+      accountId: SINGLE_LOGIN_ACCOUNT_ID,
+      requestId: ledger.requestId,
+      attempt: 0,
+      at: Date.now(),
+      session: ledger.session,
+      model: this.targetModel,
+      reason: undefined,
+      outcome,
+      tokens: ledger.billed ?? null,
+      finalInput: ledger.billed ? ledger.finalInput : null,
+    });
   }
 
   /**
@@ -1504,8 +1620,77 @@ export class ComposedHandler implements ModelHandler {
     const adapter = this.getAdapter();
     if (typeof adapter.reset === "function") adapter.reset();
 
-    // 3. Convert messages and tools
-    let messages = adapter.convertMessages(claudeRequest, filterIdentity);
+    // 2a. Remove Claude Code's identity from the text it injects (system
+    // prompt, reminders, tool descriptions) unless the upstream model really
+    // is Claude. After hook stage A, which reads the original system text.
+    const keepIdentity = keepsClaudeIdentity({
+      native: this.routeInfo().native,
+      vendor: this.upstreamFacts()?.vendor ?? null,
+      model: this.bareModelName,
+    });
+    if (!keepIdentity) {
+      claudeRequest = scrubHarnessIdentity(claudeRequest, identityHeadFor(this.provider.name));
+    }
+
+    // 2a'. Remove the system-prompt paragraphs this provider's server refuses
+    // (antigravity only). Outside the `keepIdentity` test on purpose: the
+    // server's filter is in front of every model it serves, Claude included.
+    claudeRequest = removeProviderRefusedText(claudeRequest, this.provider.name);
+
+    // 2b. Rename tools to the provider's own names (antigravity only): in the
+    // definitions, in `tool_choice` and in assistant-history tool_use blocks.
+    // The alias is this request's own: stage B looks a hook's tool up through
+    // `forward`, and the gemini-sse case undoes the rename on the response with
+    // `restore`. A name sent out must come back, or Claude Code gets a tool_use
+    // it never declared.
+    const toolAlias = aliasToolsForProvider(claudeRequest, this.provider.name);
+    claudeRequest = toolAlias.request;
+
+    // 2c. Give inline `role: "system"` messages to the model. Claude Code
+    // sends the skill list, MCP server instructions and background-task
+    // notifications that way, and the Gemini, Chat Completions and Responses
+    // converters convert only `user` and `assistant` messages: without this the
+    // text never reaches the model. Each one becomes a text block in the user
+    // message beside it, at its own position (see `inline-system.ts` for why
+    // not the system prompt). After 2a, so the text is already scrubbed.
+    const withInlineSystem = inlineSystemAsUserText(claudeRequest.messages);
+    if (withInlineSystem !== claudeRequest.messages) {
+      claudeRequest = { ...claudeRequest, messages: withInlineSystem };
+    }
+
+    // 2d. Say in text what a `tool_reference` item of a tool result means.
+    // Claude Code answers `ToolSearch` with that pointer and no text, and no
+    // converter carries it: the Anthropic-shaped one removes it for every
+    // host, the others never read it. So the model read an empty result.
+    // Outside the `keepIdentity` test: a Claude model behind a gateway or
+    // `antigravity` is on the same wires. The sentence names the tool as the
+    // body will declare it: after the 2b alias, under the name the converter
+    // answers for it (`declaredToolNames`). A tool the request does not
+    // declare, one the converter declares under no name, or one past its
+    // tool-count cap is not declared, and the sentence says so. The names are
+    // asked for once, and only when a result holds a reference.
+    let declaredNames: Map<string, string | null> | undefined;
+    const sentName = (name: string): string | null => {
+      declaredNames ??= adapter.declaredToolNames(
+        (claudeRequest.tools ?? [])
+          .slice(0, adapter.getMaxToolCount() ?? undefined)
+          .map((tool: any) => tool?.name)
+          .filter((toolName: unknown): toolName is string => typeof toolName === "string")
+      );
+      return declaredNames.get(toolAlias.forward(name)) ?? null;
+    };
+    const withToolReferences = toolReferencesAsText(claudeRequest.messages, {
+      nameOf: (name) => sentName(name) ?? toolAlias.forward(name),
+      isDeclared: (name) => sentName(name) !== null,
+    });
+    if (withToolReferences !== claudeRequest.messages) {
+      claudeRequest = { ...claudeRequest, messages: withToolReferences };
+    }
+
+    // 3. Convert messages and tools. No identity filter here: step 2a already
+    // scrubbed `claudeRequest` (or `keepIdentity` left it alone), so a second
+    // pass would only risk re-adding a header to the cleaned prompt.
+    let messages = adapter.convertMessages(claudeRequest, undefined);
     let tools = adapter.convertTools(claudeRequest, this.options.summarizeTools);
 
     // Per-API tool-count cap (e.g. OpenAI Chat Completions hard-caps `tools` at
@@ -1524,24 +1709,31 @@ export class ComposedHandler implements ModelHandler {
 
     // Handle image content for models that don't support vision
     if (!this.getModelSupportsVision()) {
-      // Collect all image blocks from all messages with their positions.
+      // Collect all top-level image blocks from all messages with their positions.
       // Supports both OpenAI format (image_url) and Anthropic format (type:"image"|"document").
+      // Parts nested in a tool_result's content array are only counted: they never
+      // go to the vision proxy and take the strip path below.
+      const isUnsupportedPart = (part: any): boolean =>
+        part?.type === "image_url" || part?.type === "image" || part?.type === "document";
       const imageBlocks: Array<{ msgIdx: number; partIdx: number; block: OpenAIImageBlock }> = [];
+      let nestedImageCount = 0;
       for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
         const msg = messages[msgIdx];
         if (Array.isArray(msg.content)) {
           for (let partIdx = 0; partIdx < msg.content.length; partIdx++) {
             const part = msg.content[partIdx];
-            if (part.type === "image_url" || part.type === "image" || part.type === "document") {
+            if (isUnsupportedPart(part)) {
               imageBlocks.push({ msgIdx, partIdx, block: part as OpenAIImageBlock });
+            } else if (part?.type === "tool_result" && Array.isArray(part.content)) {
+              nestedImageCount += part.content.filter(isUnsupportedPart).length;
             }
           }
         }
       }
 
-      if (imageBlocks.length > 0) {
+      if (imageBlocks.length + nestedImageCount > 0) {
         log(
-          `[ComposedHandler] Non-vision model received ${imageBlocks.length} image(s), calling vision proxy`
+          `[ComposedHandler] Non-vision model received ${imageBlocks.length + nestedImageCount} image(s), calling vision proxy`
         );
         // Only attempt vision proxy for OpenAI-format image_url blocks (proxy expects that format).
         // Anthropic-format image/document blocks are stripped directly.
@@ -1567,34 +1759,11 @@ export class ComposedHandler implements ModelHandler {
           }
           log(`[ComposedHandler] Vision proxy described ${descriptions.length} image(s)`);
           // Strip any remaining Anthropic-format image/document blocks
-          for (const msg of messages) {
-            if (Array.isArray(msg.content)) {
-              msg.content = msg.content.filter(
-                (part: any) => part.type !== "image" && part.type !== "document"
-              );
-              if (msg.content.length === 1 && msg.content[0].type === "text") {
-                msg.content = msg.content[0].text;
-              } else if (msg.content.length === 0) {
-                msg.content = "";
-              }
-            }
-          }
+          replaceUnsupportedParts(messages, ["image", "document"]);
         } else {
           // Vision proxy failed or not applicable — strip all unsupported image/document blocks
           log("[ComposedHandler] Stripping image/document blocks (vision not supported)");
-          for (const msg of messages) {
-            if (Array.isArray(msg.content)) {
-              msg.content = msg.content.filter(
-                (part: any) =>
-                  part.type !== "image_url" && part.type !== "image" && part.type !== "document"
-              );
-              if (msg.content.length === 1 && msg.content[0].type === "text") {
-                msg.content = msg.content[0].text;
-              } else if (msg.content.length === 0) {
-                msg.content = "";
-              }
-            }
-          }
+          replaceUnsupportedParts(messages, ["image_url", "image", "document"]);
         }
       }
     }
@@ -1634,7 +1803,7 @@ export class ComposedHandler implements ModelHandler {
     // changes the Claude-format copy only, journaled `capped`). It runs before
     // the raw tier on purpose: a raw `providerRequest` hook sees the request the
     // closed actions produced.
-    hookScope?.applyToolDescriptions(claudeRequest.tools ?? [], tools);
+    hookScope?.applyToolDescriptions(claudeRequest.tools ?? [], tools, toolAlias.forward);
 
     // 3b. Raw `providerRequest` hooks (the unsafe tier; the Gemini
     // thought-signature built-in lives here), after stage B so they see the
@@ -1661,7 +1830,7 @@ export class ComposedHandler implements ModelHandler {
     let requestPayload = adapter.buildPayload(claudeRequest, messages, tools);
 
     // Merge provider-specific extra fields
-    const extraFields = this.provider.getExtraPayloadFields?.();
+    const extraFields = await this.provider.getExtraPayloadFields?.();
     if (extraFields) {
       Object.assign(requestPayload, extraFields);
     }
@@ -1691,6 +1860,8 @@ export class ComposedHandler implements ModelHandler {
     // --model-params, which stays the user's last word.
     let wireHeaders: WireHeader[] = [];
     let wireBorrowed: string[] = [];
+    let codexSpeed: WireChoices["speed"];
+    let fastSpeed: WireChoices["speed"];
     const wire = this.options.connection?.wire;
     if (wire?.status === "known") {
       const choices: WireChoices = {
@@ -1717,6 +1888,23 @@ export class ComposedHandler implements ModelHandler {
         choices.mode = { value: "pro", explicit: false };
       }
       if (wireSpeed) choices.speed = { value: wireSpeed, explicit: true };
+      // A Codex connection the catalog has no speed answer for: the account's
+      // own dynamic models catalog decides it at 5s, once this request is
+      // signed. Deferred, not refused — a refusal here would make `#fast` fail
+      // on an account that offers the tier.
+      if (
+        choices.speed &&
+        this.provider.name === "openai-codex" &&
+        wire.speed.status === "unknown"
+      ) {
+        codexSpeed = choices.speed;
+        choices.speed = undefined;
+      } else if (choices.speed && !choices.speed.explicit) {
+        // Claude Code's `/fast`: decided at 5f, once the signing credential
+        // says whether the faster tier would be billed per token.
+        fastSpeed = choices.speed;
+        choices.speed = undefined;
+      }
 
       const shaped = shapeRequestFromWire(
         requestPayload,
@@ -1931,6 +2119,27 @@ export class ComposedHandler implements ModelHandler {
       }
     }
 
+    // 5f. Claude Code's `/fast` (deferred at 5w). Claude Code keeps `fastMode`
+    // in the user's settings, so it arrives on every request of every later
+    // session without the user naming it for this model. It is applied only
+    // to a request billed as a subscription (`signedBilling`: the signing arm
+    // for `openai-codex`, the fixed category for every other provider); on a
+    // metered request it would raise the per-token price, so it is dropped,
+    // with one stderr line per model. `#fast` on the model spec is explicit
+    // and was applied at 5w.
+    if (fastSpeed && wire?.status === "known") {
+      if (!this.signedBilling(binding).subscription) {
+        log(
+          `[Wire] ${this.wireWhere()}: speed ${fastSpeed.value} (Claude Code /fast) not sent: the request is metered`
+        );
+        if (wireSpeedOffered(wire.speed, fastSpeed.value)) this.noticeFastIgnored("catalog");
+      } else {
+        const applied = applyWireSpeed(requestPayload, wire, fastSpeed);
+        for (const note of applied.notes) log(`[Wire] ${this.wireWhere()}: ${note}`);
+        wireHeaders = [...wireHeaders, ...applied.headers];
+      }
+    }
+
     // 5r. Code-mode resume (`openai-codex`): tool_results answering a suspended
     // exec script's batch feed the script. After 5b, so the account is THIS
     // request's; after 3b, so a synthetic reply gets the same raw hooks (the
@@ -1975,8 +2184,70 @@ export class ComposedHandler implements ModelHandler {
     }
 
     // 5c. Provider payload transformation (e.g., CodeAssist envelope wrapping)
+    // `transportRequest` is THIS request's transport value: the exact value the
+    // transform returned, or (no transform) the payload first serialized at 6a.
+    // Every per-request transport hook gets it (`serializeBody`,
+    // `enqueueRequest` `opts.request`, `getActiveModelName`,
+    // `rewriteInStreamError`), so a transport serving overlapping requests
+    // reads this request's own state. `requestPayload` is reassigned later and
+    // is no key.
+    let transportRequest: unknown;
     if (this.provider.transformPayload) {
       requestPayload = this.provider.transformPayload(requestPayload, claudeRequest, binding);
+      transportRequest = requestPayload;
+    }
+
+    // 5s. Codex speed (deferred at 5w): the tier the account's dynamic models
+    // catalog lists for this model, written at `service_tier`. Only the signing
+    // account's own answer counts (`accountOnly`): the Codex CLI's cache is not
+    // keyed by account, so it never proves this account's entitlement. Before 5d, so
+    // both code-mode shapes are built from a payload that already carries it.
+    // A non-explicit tier (Claude Code's `/fast`) is recoverable: a 400 naming
+    // `service_tier` resends without it, like a borrowed field.
+    // On the api-key arm no account can be asked, and a `/fast` the user did
+    // not name for this model is never billed per token (see 5f).
+    if (codexSpeed) {
+      // The account's `/models` answer is upstream text that reaches the log and
+      // a 400 below, before `fetchHeaders` registers this request's signing
+      // values; register the binding's own credential values first, so an echo
+      // of them is redacted in both.
+      addSigningSecrets(
+        c,
+        credentialValuesFromRequest(binding?.auth?.headers, this.signedEndpoint(binding))
+      );
+      const accountKey = accountKeyFromBinding(binding);
+      const subscription = this.signedBilling(binding).subscription;
+      const modelInfo = !subscription
+        ? ("unsigned" as const)
+        : binding && accountKey
+          ? await getCodexModelInfo(String(requestPayload?.model ?? ""), binding, accountKey, {
+              accountOnly: true,
+            })
+          : undefined;
+      const outcome = decideCodexSpeed(codexSpeed, modelInfo);
+      const where = this.wireWhere();
+      log(`[Wire] ${where}: ${outcome.note}`);
+      if (!subscription && !codexSpeed.explicit && codexSpeed.value !== "standard") {
+        this.noticeFastIgnored("codex");
+      }
+      if (outcome.refusal) {
+        return c.json(
+          wrapAnthropicError(
+            400,
+            redactForClient(`claudish: ${outcome.refusal} (${where})`),
+            "invalid_request_error"
+          ),
+          400 as any
+        );
+      }
+      if (outcome.tier && requestPayload.service_tier !== undefined) {
+        // --model-params (5a) stays the user's last word, and its value is never
+        // the recoverable one.
+        log(`[Wire] ${where}: service_tier already set by --model-params; speed tier not written`);
+      } else if (outcome.tier) {
+        requestPayload.service_tier = outcome.tier;
+        if (!codexSpeed.explicit) wireBorrowed = [...wireBorrowed, CODEX_SERVICE_TIER_POINTER];
+      }
     }
 
     // 5d. Code mode (`openai-codex` only; by default `auto`, on where
@@ -2088,6 +2359,13 @@ export class ComposedHandler implements ModelHandler {
       addSigningSecrets(c, credentialValuesFromRequest(fetched, this.signedEndpoint(b)));
       addSigningSecrets(c, transportSecrets(b));
       signing.headers = fetched;
+      // A single-login provider signs only with its one login (Kimi Code's
+      // KIMI_CODING_API_KEY buys the same plan), so a signed request is that
+      // account's: its row is written once the request is over.
+      const providerName = this.provider.name;
+      if (!ledger.singleLogin && isSingleLoginLedgerProvider(providerName)) {
+        ledger.singleLogin = { provider: providerName, written: false };
+      }
       return fetched;
     };
     let headers: Record<string, string>;
@@ -2136,8 +2414,9 @@ export class ComposedHandler implements ModelHandler {
     // Always the encoding of the CURRENT `requestPayload`: parameter recovery
     // replaces the payload and re-encodes it here, so the 401 auth retry below
     // never resends bytes the provider already rejected.
+    if (!this.provider.transformPayload) transportRequest = requestPayload;
     const serialize = () =>
-      this.provider.serializeBody?.(requestPayload) ?? {
+      this.provider.serializeBody?.(requestPayload, transportRequest) ?? {
         body: JSON.stringify(requestPayload),
         contentType: "application/json",
       };
@@ -2330,7 +2609,10 @@ export class ComposedHandler implements ModelHandler {
       );
       const fetchCurrent = () => {
         if (callSignal?.aborted) return Promise.reject(callAbortError());
-        return fetch(
+        const send = this.provider.fetch
+          ? (url: string, init: RequestInit) => this.provider.fetch!(url, init)
+          : fetch;
+        return send(
           activeEndpoint,
           mergeSignalIntoInit(
             {
@@ -2347,7 +2629,10 @@ export class ComposedHandler implements ModelHandler {
       let received: Response;
       try {
         received = await (this.provider.enqueueRequest
-          ? this.provider.enqueueRequest(fetchCurrent, { signal: attemptSignal })
+          ? this.provider.enqueueRequest(fetchCurrent, {
+              signal: attemptSignal,
+              request: transportRequest,
+            })
           : fetchCurrent());
       } catch (error) {
         clamp.disarm();
@@ -2476,8 +2761,8 @@ export class ComposedHandler implements ModelHandler {
     if (episodeCount() > 0) noteTargetReachable(this.provider.name, endpoint);
 
     // Check if the transport fell back to a different model (e.g., capacity exhaustion)
-    if (this.provider.getActiveModelName?.()) {
-      const activeModel = this.provider.getActiveModelName()!;
+    const activeModel = this.provider.getActiveModelName?.(transportRequest);
+    if (activeModel) {
       this.tokenTracker.setActiveModelName(activeModel);
       log(`[ComposedHandler] Transport fell back to model: ${activeModel}`);
     }
@@ -2633,9 +2918,10 @@ export class ComposedHandler implements ModelHandler {
               }
               recovery = { payload: classic.payload, note: "lite request rejected; classic shape" };
             }
-            // Fields borrowed from the owner's connection (this connection's own
-            // value is unknown) are the first suspects: tried in turn, dropped on the
-            // 400 that names them. Only those fields — never one the wire published.
+            // Fields this connection's wire does not publish (borrowed from the
+            // owner's connection, or a non-explicit Codex `service_tier` from 5s)
+            // are the first suspects: tried in turn, dropped on the 400 that names
+            // them. Only those fields — never one the wire published.
             if (!recovery) {
               recovery = recoverBorrowedWireFields(requestPayload, wireBorrowed, errorText);
               if (recovery) wireBorrowed = [];
@@ -2822,8 +3108,8 @@ export class ComposedHandler implements ModelHandler {
                   // response, never a throw: inside the recovery ladder an
                   // unclassified throw escapes `handle()`. A 503, never a 401: no
                   // credential was rejected, and a headerless 401 reads as a
-                  // subscription's rejected login (`isSubscriptionCredentialRejection`),
-                  // which walks a bare chain onto a metered hop. The pool pins
+                  // rejected login (`isRejectedCredentialAnswer`), which walks a
+                  // bare chain onto the next hop, metered included. The pool pins
                   // the rejected account, so for a pooled request this is a
                   // backstop; for the legacy login it catches a re-login onto
                   // another ChatGPT account between the sign and the 401.
@@ -3171,9 +3457,12 @@ export class ComposedHandler implements ModelHandler {
             const msgTail = oneLineMsg
               ? ` (${oneLineMsg.length > 200 ? `${oneLineMsg.slice(0, 200)}…` : oneLineMsg})`
               : "";
-            logStderr(
-              `Error [${this.provider.displayName}]: HTTP ${response.status}. ${hint}${msgTail}`
-            );
+            // Claude Code re-sends a turn answered 400 up to five times with one
+            // feature removed each time; the line is the same each time, so stderr
+            // shows it once per window and the debug log keeps every occurrence.
+            const errorLine = `Error [${this.provider.displayName}]: HTTP ${response.status}. ${hint}${msgTail}`;
+            if (firstInWindow(errorLine)) logStderr(errorLine);
+            else log(errorLine);
 
             // Extract structured error type from provider response body if present
             let providerErrorType: string | undefined;
@@ -3261,21 +3550,20 @@ export class ComposedHandler implements ModelHandler {
                   ? CONTEXT_OVERFLOW_PHRASE
                   : undefined,
               });
-              // A SUBSCRIPTION's rejected credential carries the terminal verdict
+              // A rejected credential carries the terminal verdict on every tier
               // (`auth-failure.ts`): an explicit spec stops with the login hint, and
               // a routing chain moves to its next hop with a notice naming that
-              // hop's billing (`FallbackHandler`). A spent allowance (402/429) is
-              // not a credential failure and advances with its own warning.
-              // A model the provider does not carry (Zen Go's 401 "Model <id> is not
-              // supported") is NOT a credential rejection and keeps advancing.
-              // Subscription by THIS request's signing arm (`signedBilling`): for
-              // `openai-codex` the probe reads a process-wide last-signed arm.
-              // FallbackHandler still asks the probe for the same hop (main's code).
-              const verdictHeaders =
-                this.signedBilling(binding).subscription &&
-                isCredentialRejection(response.status, errorText)
-                  ? authVerdictHeaders("terminal")
-                  : undefined;
+              // hop's billing (`FallbackHandler`). The verdict is decided HERE,
+              // from the raw upstream body: after the remap to 400 a 403 bad key
+              // and a 403 RegionError look alike, so the chain could not tell them
+              // apart and a metered 403 advanced with no notice.
+              // A spent allowance (402/429) is not a credential failure and
+              // advances with its own warning. A model the provider does not carry
+              // (Zen Go's 401 "Model <id> is not supported") is NOT a credential
+              // rejection and keeps advancing.
+              const verdictHeaders = isCredentialRejection(response.status, errorText)
+                ? authVerdictHeaders("terminal")
+                : undefined;
               // Carry the ORIGINAL upstream status as a structured field so
               // machine consumers (probe classification) can tell a remapped
               // auth failure from a genuine 400.
@@ -3441,7 +3729,11 @@ export class ComposedHandler implements ModelHandler {
         // doctrine as 7b — retry the transient class, and surface the terminal class
         // as a 400 rendered inline rather than a status Claude Code silently retries.
         if (this.resolveStreamFormat() === "connect-proto") {
-          const settled = await this.settleDevinStreamHead(response, () => attempt());
+          const settled = await this.settleDevinStreamHead(
+            response,
+            () => attempt(),
+            transportRequest
+          );
           if (callAborted(c)) {
             if (settled.kind === "ok") await settled.response.body?.cancel().catch(() => {});
             return this.respondCallAborted(startTime, fallbackMeta);
@@ -3649,7 +3941,7 @@ export class ComposedHandler implements ModelHandler {
         // dropped fields, and a leg re-sends the body that was accepted.
         serializeBody: (body) => {
           const b = body ?? requestPayload;
-          const s = this.provider.serializeBody?.(b);
+          const s = this.provider.serializeBody?.(b, transportRequest);
           return {
             body: s?.body ?? JSON.stringify(b),
             contentType: s?.contentType ?? "application/json",
@@ -3657,7 +3949,7 @@ export class ComposedHandler implements ModelHandler {
         },
         getRequestInit: () => (this.provider.getRequestInit?.() || {}) as Record<string, unknown>,
         enqueueRequest: this.provider.enqueueRequest
-          ? (fn, o) => this.provider.enqueueRequest!(fn, o)
+          ? (fn, o) => this.provider.enqueueRequest!(fn, { ...o, request: transportRequest })
           : undefined,
         settleStreamHead: async (res, reissue, signal) => {
           const settled = await this.settleResponsesStreamHead(res, reissue, { signal });
@@ -3781,6 +4073,9 @@ export class ComposedHandler implements ModelHandler {
         onStreamComplete,
         (code, message) => {
           streamApiError = { code, message };
+          // The proof a team slot or one-shot session needs to read the marker text block
+          // as an error rather than as the model's own text.
+          this.tokenTracker.recordInBandApiError(code);
         },
         hookScope?.raw.streamTap(),
         responsesTurn,
@@ -3792,7 +4087,9 @@ export class ComposedHandler implements ModelHandler {
             output: u.output,
           };
           ledger.finalInput = u.finalInput;
-        }
+        },
+        toolAlias.restore,
+        toolAlias.restoreArguments
       ),
       () => {
         clientCancelled = true;
@@ -3966,7 +4263,8 @@ export class ComposedHandler implements ModelHandler {
    */
   private async settleDevinStreamHead(
     initial: Response,
-    reissue: () => Promise<Response>
+    reissue: () => Promise<Response>,
+    request?: unknown
   ): Promise<
     | { kind: "ok"; response: Response }
     | { kind: "terminal"; code: string; message: string }
@@ -3975,8 +4273,12 @@ export class ComposedHandler implements ModelHandler {
     // Optional-method probe rather than a `ProviderTransport` member: this whole
     // branch is Devin-specific by construction, and widening the shared
     // interface for one consumer would invite the next provider to add another.
+    // `request` is the request's transport value, so the rewrite names the uid
+    // THIS request sent.
     const rewrite = (
-      this.provider as { rewriteInStreamError?: (code: string, message: string) => string }
+      this.provider as {
+        rewriteInStreamError?: (code: string, message: string, request?: unknown) => string;
+      }
     ).rewriteInStreamError?.bind(this.provider);
 
     let response = initial;
@@ -3986,7 +4288,7 @@ export class ComposedHandler implements ModelHandler {
       if (verdict.kind === "clean") return { kind: "ok", response: verdict.response };
 
       if (verdict.kind === "terminal") {
-        const message = rewrite?.(verdict.code, verdict.message) ?? verdict.message;
+        const message = rewrite?.(verdict.code, verdict.message, request) ?? verdict.message;
         log(`[${this.provider.displayName}] terminal in-stream error ${verdict.code}`);
         return { kind: "terminal", code: verdict.code, message };
       }
@@ -4110,7 +4412,11 @@ export class ComposedHandler implements ModelHandler {
      * reports it once over every leg (`onTurnBilled`); every other format
      * reports it from `onTokenUpdate`.
      */
-    onBilled?: (u: TurnBilledUsage) => void
+    onBilled?: (u: TurnBilledUsage) => void,
+    /** Undoes this request's tool-name alias on a tool call the provider returns. */
+    restoreToolName?: (name: string) => string,
+    /** Undoes this request's tool-argument alias on the same call. */
+    restoreToolArguments?: (wireName: string, args: unknown) => unknown
   ): Response {
     // Local mutable copy so we can null it out after firing (prevents double-firing)
     // without reassigning the function parameter.
@@ -4258,9 +4564,14 @@ export class ComposedHandler implements ModelHandler {
 
       case "gemini-sse": {
         // Build onToolCall callback to register tool calls + thoughtSignatures on the adapter
-        const onToolCall = (toolId: string, name: string, thoughtSignature?: string) => {
+        const onToolCall = (
+          toolId: string,
+          name: string,
+          thoughtSignature?: string,
+          callId?: string
+        ) => {
           if (typeof (adapter as any).registerToolCall === "function") {
-            (adapter as any).registerToolCall(toolId, name, thoughtSignature);
+            (adapter as any).registerToolCall(toolId, name, thoughtSignature, callId);
           }
         };
         return createGeminiSseStream(c, response, {
@@ -4272,6 +4583,8 @@ export class ComposedHandler implements ModelHandler {
           onToolCallObserved: observeToolCall,
           unwrapResponse: this.options.unwrapGeminiResponse,
           priorInputTokens,
+          mapToolName: restoreToolName,
+          mapToolArguments: restoreToolArguments,
         });
       }
 

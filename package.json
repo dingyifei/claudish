@@ -1,6 +1,6 @@
 {
   "name": "claudish-monorepo",
-  "version": "14.5.1",
+  "version": "15.2.0",
   "private": true,
   "description": "Monorepo for Claudish - Run Claude Code with any model",
   "type": "module",
@@ -22,6 +22,9 @@
     "format": "bun run --cwd packages/cli format && bun run --cwd packages/macos-bridge format",
     "test": "bun run --cwd packages/cli test && bun run --cwd packages/macos-bridge test && bun test ./scripts/*.test.ts",
     "test:safe": "bun run scripts/guard-real-config.ts -- bun run test",
+    "test:macos": "bun scripts/test-macos.ts",
+    "review:routing": "bun scripts/routing-review.ts",
+    "act:local": "bun scripts/act-local.ts",
     "test:mcp": "bun run packages/cli/src/mcp-e2e/runner.ts",
     "test:mcp:op": "bun run packages/cli/src/mcp-e2e/runner.ts --group op",
     "madbench": "bun run packages/cli/src/madbench/runner.ts",

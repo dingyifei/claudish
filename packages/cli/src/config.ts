@@ -21,6 +21,18 @@ export const ENV = {
   CLAUDISH_PROVIDER_NAME: "CLAUDISH_PROVIDER_NAME", // Provider display name (e.g. "Alibaba Token Plan"); UNSET when not known at spawn time
   ANTHROPIC_MODEL: "ANTHROPIC_MODEL", // Claude Code standard env var for model selection
   ANTHROPIC_SMALL_FAST_MODEL: "ANTHROPIC_SMALL_FAST_MODEL", // Claude Code standard env var for fast model
+  // Claude Code's marker for a session whose provider routing and credential belong
+  // to the process that launched it: settings files can then set neither.
+  CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+  // Claude Code treats its base URL as Anthropic's own API only with this set to 1.
+  CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL: "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL",
+  // Set beside the two above when claudish itself set them, so a process that
+  // inherits all three knows the pair is claudish's and not the user's.
+  CLAUDISH_SET_HOST_ROUTING_VARS: "CLAUDISH_SET_HOST_ROUTING_VARS",
+  // JSON record (name → value) of the ANTHROPIC_MODEL / ANTHROPIC_SMALL_FAST_MODEL
+  // values claudish set in a child, so a process that inherits them can tell
+  // claudish's values from the user's own.
+  CLAUDISH_SET_MODEL_VARS: "CLAUDISH_SET_MODEL_VARS",
   // Claudish model mapping overrides (highest priority)
   CLAUDISH_MODEL_OPUS: "CLAUDISH_MODEL_OPUS",
   CLAUDISH_MODEL_SONNET: "CLAUDISH_MODEL_SONNET",
@@ -108,6 +120,12 @@ export const ENV = {
   CLAUDISH_PANE_CHILD: "CLAUDISH_PANE_CHILD", // "1" anywhere inside a claudish-started session
   CLAUDISH_PANE_ENV: "CLAUDISH_PANE_ENV", // JSON snapshot of the MCP server's environment; re-applied, then deleted
   CLAUDISH_PANE_CWD: "CLAUDISH_PANE_CWD", // realpath of the cwd the pane child must run in
+  // The Claude Code conversation that delegated this pane child (the MCP server's
+  // `parentSessionForCall`), set by the owner in `slotEnv` for `create_session` and
+  // every `team` slot and judge. Read once by the child's AllowanceService, pattern-
+  // checked, and written as the usage ledger's `parent`. A launch var: deleted from
+  // Claude Code's environment (`PANE_LAUNCH_VARS`), and no env file can set it.
+  CLAUDISH_PARENT_SESSION: "CLAUDISH_PARENT_SESSION",
   // Where pane sockets, records and launcher dirs live (default /tmp/claudish-mux-<uid>).
   // A location, like CLAUDISH_SESSIONS_DIR: test suites that start a real MCP server point
   // it at their own root so the startup sweep and the pane limit stay inside the test.

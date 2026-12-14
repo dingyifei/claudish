@@ -1,5 +1,5 @@
-import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -45,6 +45,26 @@ afterAll(() => {
 });
 
 const { credentials } = await import("../../auth/credentials/authority.js");
+
+// The account list must not come from this machine. A configured Codex pool
+// in ~/.claudish/config.json makes poolConfigured() true, and signRequest then
+// refuses the api-key arm with MeteredEscapeError (MTL-354 item 3).
+const accountRegistry = await import("../../auth/accounts/registry.js");
+let machineRegistry: InstanceType<typeof accountRegistry.AccountRegistry> | undefined;
+beforeAll(() => {
+  machineRegistry = accountRegistry.getAccountRegistry();
+  const emptyConfig = join(testHome, "config.json");
+  writeFileSync(emptyConfig, "{}\n");
+  accountRegistry.setAccountRegistryForTests(
+    new accountRegistry.AccountRegistry({
+      configPath: () => emptyConfig,
+      legacyCodexPath: () => join(testHome, "no-legacy-codex-oauth.json"),
+    })
+  );
+});
+afterAll(() => {
+  accountRegistry.setAccountRegistryForTests(machineRegistry ?? null);
+});
 
 const museCore = await import("../../providers/meta-muse/muse-credentials.js");
 const museKeychain = await import("../../providers/meta-muse/muse-keychain.js");
@@ -116,8 +136,6 @@ const CODEX_OAUTH_AUTH = {
     originator: "codex_cli_rs",
     accept: "text/event-stream",
     "chatgpt-account-id": FAKE_ACCOUNT,
-    "x-conversation-id": "claudish-session",
-    "x-session-id": "claudish-session",
   },
   endpoint: CODEX_ENDPOINT,
   transformPayload: (p: any) => ({
@@ -204,8 +222,9 @@ describe("OpenAICodexTransport — OAuth present (delegated)", () => {
     expect(headers.originator).toBe("codex_cli_rs");
     expect(headers.accept).toBe("text/event-stream");
     expect(headers["chatgpt-account-id"]).toBe(FAKE_ACCOUNT);
-    expect(headers["x-conversation-id"]).toBe("claudish-session");
-    expect(headers["x-session-id"]).toBe("claudish-session");
+    expect(headers["x-conversation-id"]).toBeUndefined();
+    expect(headers["x-session-id"]).toBeUndefined();
+    expect(headers["session-id"]).toMatch(/^claudish_/);
 
     // transformPayload adds the auth-derived store/include bits.
     const out = t.transformPayload({ model: "gpt-5.1-codex", input: "hi" }, undefined, { auth });
@@ -240,6 +259,19 @@ describe("OpenAICodexTransport — no OAuth (api-key half answers)", () => {
     expect(headers.Authorization).toBe("Bearer sk-codex-key");
     expect(headers["OpenAI-Beta"]).toBeUndefined();
     expect(headers["chatgpt-account-id"]).toBeUndefined();
+  });
+
+  test("getHeaders sends exactly the api-key artifact's headers, with no session-id or thread-id", async () => {
+    const t = new OpenAICodexTransport(provider, "gpt-5.1-codex", "sk-codex-key");
+    const auth = await t.signRequest({});
+    const claudeRequest = {
+      metadata: { user_id: JSON.stringify({ session_id: "019c7f9e-bbbb-7000-8000-bbbbbbbbbbbb" }) },
+    };
+
+    const headers = await t.getHeaders(claudeRequest, { auth });
+    expect(headers["session-id"]).toBeUndefined();
+    expect(headers["thread-id"]).toBeUndefined();
+    expect(headers).toEqual({ Authorization: "Bearer sk-codex-key" });
   });
 
   test("transformPayload normalizes model but does NOT add auth store/include bits", async () => {

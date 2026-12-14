@@ -21,7 +21,7 @@ const { CodexAccountManagement } = await import(src + "/auth/accounts/management
 const { FileTokenStore, LegacyCodexFileStore, fingerprintOf } = await import(src + "/auth/accounts/token-store.ts");
 const { AccountRegistry } = await import(src + "/auth/accounts/registry.ts");
 const { StateStore } = await import(src + "/auth/accounts/state-store.ts");
-const { accountTokenPath } = await import(src + "/auth/accounts/paths.ts");
+const { accountTokenPath, statePath } = await import(src + "/auth/accounts/paths.ts");
 let { loadConfig, saveConfig } = await import(src + "/profile-config.ts");
 if (process.env.ACCOUNTS_2A_MUTATION === "stale-global-save") {
   const original = readFileSync(src + "/profile-config.ts", "utf8");
@@ -112,9 +112,10 @@ try {
     result = { kind: selected.kind, read, mode, runnerCalls, tokenExists: existsSync(accountTokenPath(ref.provider, ref.id)) };
     setKeychainTestDeps(null);
   } else if (scenario === "grammar") {
-    const { parseAccountMutation } = await import(src + "/account-command.ts");
-    const invalid = [[], ["add", "claude"], ["use", "codex", "work"], ["add", "codex", "extra"], ["add", "codex", "--id", ids[0]], ["add", "codex", "--token", "secret"], ["remove", "codex"], ["disable", "codex", "A", "--yes"], ["login", "codex", "A", "--delete-file"], ["add", "codex", "--label"], ["add", "codex", "--label", "A", "--label", "B"], ["remove", "codex", "A", "--id", "../invalid"]];
-    result = { refused: await Promise.all(invalid.map(args => catchFailure(() => management.run(parseAccountMutation(args))))), parsed: parseAccountMutation(["remove", "codex", "work", "--yes", "--id", ids[0]]), config: raw(), exchanges };
+    const { parseAccountArgv } = await import(src + "/accounts-cli/grammar.ts");
+    const invalid = [["add", "codex", "a", "extra"], ["add", "codex", "--token", "secret"], ["remove", "codex", "A", "--enable"], ["login", "codex", "A", "--delete-file"], ["login", "codex", "--rename"], ["login", "codex", "A", "--enable", "--rename", "B"], ["remove", "codex", "A", "--id", ids[0], "--id", ids[1]], ["switch", "codex", "--follow", "on"], ["usage", "codex", "--yes"], ["remove", "codex", "--delete-file", "--disable"]];
+    const parsed = parseAccountArgv(["remove", "codex", "work", "--yes", "--id", ids[0]]);
+    result = { refused: invalid.map(args => !parseAccountArgv(args).ok), parsed: parsed.ok ? { verb: parsed.command.verb, account: parsed.command.account, id: parsed.command.id, yes: parsed.command.yes, deleteFile: parsed.command.deleteFile } : null, config: raw(), exchanges };
   } else if (scenario.startsWith("concurrent-")) {
     const pendingCallbacks = [];
     const loginResult = id => ({ credentials: { access_token: "concurrent-access", refresh_token: "concurrent-refresh", expires_at: Date.now() + 3600000, account_id: id }, identity: { chatgptAccountId: id } });
@@ -144,13 +145,13 @@ try {
     result = { error, unchanged: readFileSync(config, "utf8") === before, exchanges, tokenExists: existsSync(accountTokenPath("openai-codex", ids[0])) };
   } else if (scenario.startsWith("suppression") || scenario.startsWith("crash")) {
     const enrolled = scenario.endsWith("enrolled");
-    if (enrolled) await management.run({ verb: "disable", label: "default" });
+    if (enrolled) await management.run({ verb: "disable", selector: "default" });
     const stale = loadConfig();
     legacyStore.delete = async () => {
       if (scenario.startsWith("crash")) process.exit(41);
       throw new Error("simulated legacy file deletion denied");
     };
-    const lines = await management.run({ verb: "remove", label: "default", yes: true, deleteFile: true });
+    const lines = await management.run({ verb: "remove", selector: "default", yes: true, deleteFile: true });
     saveConfig(stale);
     result = { lines, config: raw(), legacyUnchanged: readFileSync(legacy, "utf8") === legacyBytes, accounts: registry().listAccounts("openai-codex") };
   } else {
@@ -172,12 +173,12 @@ try {
       if (scenario === "duplicate-label") identity = "different-account";
       if (scenario === "duplicate-missing") identity = undefined;
       if (scenario === "duplicate-login") identity = "different-account";
-      const error = await catchFailure(() => management.run(scenario === "duplicate-login" ? { verb: "login", label: "work" } : { verb: "add", label: scenario === "duplicate-label" ? "work" : "spare" }));
+      const error = await catchFailure(() => management.run(scenario === "duplicate-login" ? { verb: "login", selector: "work" } : { verb: "add", label: scenario === "duplicate-label" ? "work" : "spare" }));
       result = { error, unchanged: readFileSync(config, "utf8") === before, tokensUnchanged: readFileSync(accountTokenPath(ref.provider, ref.id), "utf8") === bytes };
     } else if (scenario === "disable-remove") {
-      await management.run({ verb: "disable", label: "work" });
+      await management.run({ verb: "disable", selector: "work" });
       const disabled = entry();
-      await management.run({ verb: "disable", label: "work" });
+      await management.run({ verb: "disable", selector: "work" });
       const idempotent = entry();
       await management.run({ verb: "enable", id: row.id });
       const enabled = entry();
@@ -245,10 +246,25 @@ try {
       release({ credentials: { access_token: "newer-secret", refresh_token: "newer-refresh", expires_at: Date.now() + 3600000, account_id: "owned-new" }, identity: { chatgptAccountId: "owned-new" } });
       const error = await pending;
       result = { error, config: raw(), tokenExists: existsSync(accountTokenPath(ref.provider, ref.id)) };
-    } else if (scenario === "login") {
-      await state.markExhausted(ref, Date.now() + 3600000);
-      await management.run({ verb: "login", label: "work" });
-      result = { before: firstRecord, after: await store.read(ref), entry: entry(), original: added, exhausted: state.stateFor(ref).state.exhaustedUntil, output };
+    } else if (scenario === "login" || scenario === "login-pending-older" || scenario === "login-flush-in-browser" || scenario === "exhausted-no-login") {
+      const spentAt = Date.now() - 60000;
+      const spent = { observedAt: spentAt, windows: [{ slot: "primary", displayId: "7d", lengthMinutes: 10080, usedFraction: 1, resetAt: Date.now() + 3600000 }] };
+      await state.markExhausted(ref, Date.now() + 3600000, { usage: spent });
+      // Another process's state store, holding older evidence it has not flushed.
+      const running = new StateStore();
+      if (scenario === "login-pending-older" || scenario === "login-flush-in-browser") running.noteQuota(ref, "request-before-login", { at: Date.now() - 1000, resetAt: Date.now() + 7200000 }, { ...spent, observedAt: Date.now() - 1000 });
+      // The running process flushes its pre-login mark while the browser is open: after the login began, before its state write.
+      if (scenario === "login-flush-in-browser") await new CodexAccountManagement({ ...deps, pkce: async () => { await running.flush(); return pkce(); } }).run({ verb: "login", selector: "work" });
+      else if (scenario !== "exhausted-no-login") await management.run({ verb: "login", selector: "work" });
+      if (scenario === "login-pending-older") await running.flush();
+      // Read before the acquire: the fixed PKCE clock saves an expired token, so a lease refreshes it.
+      const afterLogin = await store.read(ref);
+      const disk = existsSync(statePath()) ? (JSON.parse(readFileSync(statePath(), "utf8")).providers?.["openai-codex"]?.accounts?.[ref.id] ?? {}) : {};
+      const { AccountPool } = await import(src + "/auth/accounts/pool.ts");
+      const pool = new AccountPool("openai-codex", { registry: registry(), state: new StateStore(), storeFactory: () => store });
+      let selected = null, selectError = null;
+      try { selected = (await pool.acquire()).account.id; } catch (err) { selectError = err.message; }
+      result = { before: firstRecord, after: afterLogin, entry: entry(), original: added, exhausted: disk.exhaustedUntil ?? null, usage: disk.usage ?? null, selected, selectError, output };
     } else {
       const tokenPath = accountTokenPath(ref.provider, ref.id);
       result = { config: raw(), record: firstRecord, fingerprint: fingerprintOf("refresh-secret-marker"), legacyUnchanged: !existsSync(legacy) || readFileSync(legacy, "utf8") === legacyBytes, beforeAccounts, readOnlyUnchanged, output, notices, exchanges, callbacks, exchangesSeen, fileMode: statSync(tokenPath).mode & 0o777, dirMode: statSync(join(process.env.CLAUDISH_ACCOUNTS_DIR, "tokens/openai-codex")).mode & 0o777 };
@@ -426,11 +442,37 @@ test("C5 disable is idempotent and removal reports the effective credential", as
   expect(JSON.stringify(result.lines)).toContain("OPENAI_CODEX_API_KEY");
 }, 30_000);
 
-test("C6 login preserves identity metadata and actual quota while advancing material generation", async () => {
+test("C6 login preserves identity metadata, clears the exhaustion mark and usage snapshot, and advances material generation", async () => {
   const result = await run("login");
   expect(result.after.generation).toBe(result.before.generation + 1);
   expect(result.entry.accounts).toEqual(result.original.accounts);
+  expect(result.exhausted).toBeNull();
+  expect(result.usage).toBeNull();
+  expect(result.selectError).toBeNull();
+  expect(result.selected).toBe(result.entry.accounts[0].id);
+}, 30_000);
+
+test("C6 a running process's pending pre-login quota evidence, flushed after the login, does not bring the exhaustion mark back", async () => {
+  const result = await run("login-pending-older");
+  expect(result.exhausted).toBeNull();
+  expect(result.usage).toBeNull();
+  expect(result.selectError).toBeNull();
+  expect(result.selected).toBe(result.entry.accounts[0].id);
+}, 30_000);
+
+test("C6 another process's pre-login exhaustion mark, flushed while the browser is open, does not survive the login", async () => {
+  const result = await run("login-flush-in-browser");
+  expect(result.exhausted).toBeNull();
+  expect(result.usage).toBeNull();
+  expect(result.selectError).toBeNull();
+  expect(result.selected).toBe(result.entry.accounts[0].id);
+}, 30_000);
+
+test("C6 control: a reported exhaustion with no login keeps the account blocked", async () => {
+  const result = await run("exhausted-no-login");
   expect(result.exhausted).toBeGreaterThan(Date.now());
+  expect(result.selected).toBeNull();
+  expect(result.selectError).toContain("work — resets");
 }, 30_000);
 
 test("C6 parked browser holds no account gate and a concurrent removal prevents resurrection", async () => {
@@ -513,7 +555,7 @@ test("C5 mutation grammar rejects malformed arguments before touching files", as
   expect(result.config.subscriptionAccounts).toBeUndefined();
   expect(result.parsed).toEqual({
     verb: "remove",
-    label: "work",
+    account: "work",
     id: "aaaaaaaaaaaa",
     yes: true,
     deleteFile: false,

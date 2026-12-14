@@ -4,10 +4,15 @@ import { type Context, Hono } from "hono";
 import { cors } from "hono/cors";
 import { isEffortLevel } from "./adapters/base-api-format.js";
 import { credentials } from "./auth/credentials/authority.js";
-import { rewriteClassifierForNative } from "./classifier-passthrough.js";
+import {
+  type ClassifierConfig,
+  NO_CLASSIFIER_MODEL_MESSAGE,
+  rewriteClassifierForNative,
+} from "./classifier-passthrough.js";
 import { type CodeModeSetting, parseCodeModeSetting } from "./code-mode/policy.js";
 import {
   type AdvisorPresenceMonitor,
+  advisorKeyArmFor,
   createAdvisorPresenceMonitor,
   withAdvisorSwap,
 } from "./handlers/advisor-decorator.js";
@@ -16,21 +21,34 @@ import {
   createAdvisorPanelGateway,
 } from "./handlers/advisor-panel-gateway.js";
 import { shutdownAdvisorChains } from "./handlers/advisor-route-plan.js";
+import { bundledTaggedCache } from "./handlers/bundled-tagged-cache.js";
+import {
+  type ClaudeApiMeter,
+  claudeApiContextWindow,
+  createClaudeApiMeter,
+} from "./handlers/claude-api-meter.js";
 import type { ComposedHandlerOptions } from "./handlers/composed-handler.js";
 import { FallbackHandler } from "./handlers/fallback-handler.js";
 import type { FallbackCandidate } from "./handlers/fallback-handler.js";
-import { createHandlerSet } from "./handlers/handler-set.js";
+import { ROUTED_HANDLER_KEY_PREFIX, createHandlerSet } from "./handlers/handler-set.js";
 import { loadAdvisorSwapConfig } from "./handlers/native-handler-advisor.js";
 import { NativeHandler } from "./handlers/native-handler.js";
 import { wrapAnthropicError } from "./handlers/shared/anthropic-error.js";
 import {
+  LOGIN_ONLY_SIGNING,
+  type NativeSigning,
+  buildForwardRequest,
+  recordInboundBody,
+  setNativeSigning,
+} from "./handlers/shared/anthropic-forward.js";
+import {
   SIGNING_SECRETS_KEY,
-  addSigningSecrets,
   createSigningSecrets,
-  credentialValuesFromRequest,
   releaseWhenBodyEnds,
 } from "./handlers/shared/call-context.js";
 import { UNHANDLED_ERROR_HEADER } from "./handlers/shared/hop-decision.js";
+import { type NativePoolScope, setNativePoolScope } from "./handlers/shared/native-account-swap.js";
+import { clearTokenFileTotals } from "./handlers/shared/token-tracker.js";
 import type { ModelHandler } from "./handlers/types.js";
 import type { HookEngine } from "./hooks/engine.js";
 import { isAutoModeClassifierRequest, looksLikeClassifierShape } from "./hooks/harness.js";
@@ -41,8 +59,11 @@ import { log, logStderr } from "./logger.js";
 import { warmRecommendedModels } from "./model-loader.js";
 import { loadConfig } from "./profile-config.js";
 import { DISPLAY_NAMES } from "./providers/auto-route.js";
+import { bundledProvenance } from "./providers/bundled-list-data.js";
 import {
+  catalogOrigin,
   ensureCatalogReady,
+  implicitAnthropicTierEntry,
   logResolution,
   resolveTargetForCatalog,
   warmCatalog,
@@ -53,16 +74,21 @@ import {
   getCustomEndpointResult,
 } from "./providers/endpoint-registration.js";
 import { parseModelSpec } from "./providers/model-parser.js";
-import { proxyRouteDecision } from "./providers/native-route.js";
+import {
+  claudeSubscriptionSpecRefusal,
+  nativeRouteFor,
+  proxyRouteDecision,
+} from "./providers/native-route.js";
+import { PROBE_HOP_ORIGIN_HEADER, probeHopOriginOf } from "./providers/probe-hop-origin.js";
 import { describeMissingCredential, getProviderByName } from "./providers/provider-definitions.js";
 import {
   describeRoutingRuleProblem,
-  effectiveDefaultProvider,
   loadRoutingRuleSources,
   loadRoutingRules,
   route,
   routingRuleProblems,
 } from "./providers/routing-rules.js";
+import { shadowedEndpointRefusal } from "./providers/shadowed-endpoint.js";
 import { discoverProviderProbeModel } from "./providers/transport/provider-model-discovery.js";
 import type { ProviderTransport } from "./providers/transport/types.js";
 import {
@@ -80,6 +106,7 @@ import {
 import { closeAllEpisodes } from "./recovery/coordinator.js";
 import { redactExactValues, redactForClient } from "./redact.js";
 import { warmPricingCache } from "./services/pricing-cache.js";
+import { resolveTokenFilePath } from "./session/token-file.js";
 import { resolveUpstreamUrl } from "./test-upstream.js";
 import type { ProxyServer } from "./types.js";
 
@@ -146,14 +173,31 @@ export interface ProxyServerOptions {
    */
   modelChain?: string[];
   /**
+   * True when a PARENT claudish pinned `--model` (`--model-pinned`): the chain, or
+   * the one spec, is the parent's routing chain for a bare name, so each element
+   * is a routed hop. Absent for a model the user typed, `+` chains included: an
+   * explicit spec stays explicit, whatever its provider.
+   */
+  modelChainPinned?: boolean;
+  /**
+   * True only for a proxy claudish starts to probe hops (`--probe`, the config
+   * TUI's probe, MCP `preflight`). Such a proxy honours `PROBE_HOP_ORIGIN_HEADER`:
+   * a request marked `routed` names a hop of a bare name's routing chain and is
+   * built as step 2c builds one (`hopOrigin: "routed"`). Every other proxy ignores
+   * the header, so a client of a proxy serving Claude Code cannot turn an explicit
+   * spec into a routed hop.
+   */
+  probeProxy?: boolean;
+  /**
    * Classifier passthrough (opt-in). When `enabled`, Claude Code's auto-mode
    * permission classifier request (detected by content) is rewritten onto
-   * `model` and forwarded via the native Anthropic handler (OAuth passthrough),
+   * `model` (absent: the newest Sonnet in the cloud models catalog, read per
+   * request) and forwarded via the native Anthropic handler (OAuth passthrough),
    * bypassing role-based routing — so the main loop can run on another provider
    * while the safety classifier still runs on a real Claude model. Undefined /
    * disabled by default. See classifier-passthrough.ts.
    */
-  classifier?: { enabled: boolean; model: string };
+  classifier?: ClassifierConfig;
   /**
    * Idle self-shutdown (persistent-proxy daemon). When set, the proxy tracks
    * the time of the last real client request (`/v1/*`) and, after this many
@@ -196,6 +240,53 @@ export interface ProxyServerOptions {
    * down. Absent ⇒ no gateway; nothing is planned lazily.
    */
   advisorRuntime?: AdvisorRuntime;
+  /**
+   * Who signs this launch's native requests (`NativeSigning`): `login-only` for a
+   * Claude subscription launch, `launch-key` for the Claude API launch. Absent ⇒
+   * `inbound`: the request's own credentials, then `anthropicApiKey`, then the
+   * credential authority, for a request that arrived with none.
+   */
+  nativeSigning?: NativeSigning;
+  /**
+   * The Claude account pool may sign this launch's native `/v1/messages` requests
+   * (`nativePoolScopeFor`). Absent ⇒ it never does.
+   */
+  nativeAccountPool?: NativePoolScope;
+  /**
+   * The Claude API launch's main model, the id Claude Code was given. Read only
+   * with `launch-key` signing: the meter that records every request the launch's
+   * key signs moves the status line's context occupancy on this model's turns.
+   */
+  claudeApiMainModel?: string;
+  /**
+   * The /model lineup of a launch with listing entries, and the user's own
+   * `modelPicker` rows that are explicit claudish model specs: each row's `model`
+   * is a full claudish model spec Claude Code sends verbatim when the user picks it.
+   * A request whose model equals one is routed as sent, before the role
+   * mappings and the `--model` fallback. Data only; absent on every other launch.
+   */
+  modelLineup?: ReadonlyArray<{ model: string; label: string }>;
+  /**
+   * True on a launch with listing entries whose child keeps the user's login
+   * and starts on a Claude model or none (`claudeRowsAsPicked`). A Claude-named
+   * request that no role mapping caught is sent to the native passthrough as
+   * requested, with the launch's signing, never replaced by the `--model`
+   * fallback: Claude Code's own `/model` rows run the model the user picked.
+   */
+  claudeRowsAsPicked?: boolean;
+  /**
+   * True when the launch opted into billing a native Claude model to the
+   * Anthropic API key (`--anthropic-api-billing`). Without it, a request for a
+   * native Claude name that this launch's own model mapping chose is signed
+   * `login-only`, never with a key.
+   */
+  apiBillingOptIn?: boolean;
+  /**
+   * `advisorKeyLookupAllowed(config)`: false (a launch with no main model and no
+   * API-billing opt-in) keeps a Claude advisor member off ANTHROPIC_API_KEY on
+   * an `inbound` request. Default true.
+   */
+  advisorKeyLookup?: boolean;
   /**
    * Run hooks on this proxy's `/v1/messages` traffic. Default true. `--probe`
    * passes false: hooks never see probe traffic. Monitor mode and the
@@ -300,6 +391,23 @@ function healthModelSummary(
   return modelMap?.opus || model || modelMap?.sonnet || modelMap?.haiku || "(native)";
 }
 
+/** What resolving one request's handler found besides the handler itself. */
+interface RequestResolution {
+  markers?: WireMarkers;
+  refusal?: string;
+  /** The bare model a `claude@<id>` target is sent as on the native passthrough. */
+  nativeModel?: string;
+  /** The request's own signing when it differs from the launch's (`login-only`). */
+  signing?: NativeSigning;
+}
+
+/**
+ * The `created` field (Unix seconds) of every `GET /v1/models` entry. A fixed
+ * value: the field is required by the list's shape, no model here has a real
+ * creation time, and the `serve` slot list must stay byte-identical.
+ */
+const MODEL_LIST_CREATED = 1716000000;
+
 export async function createProxyServer(
   port: number,
   // Legacy: the OpenRouter key is now resolved through the credential authority
@@ -379,11 +487,52 @@ export async function createProxyServer(
   const withRequestHooks = (handler: ModelHandler): ModelHandler =>
     hookEngine ? withHooks(handler, hookEngine) : handler;
 
-  // Define handlers for different roles
+  /**
+   * The signing of a native request the routing step left undecided: the
+   * launch's `nativeSigning` (which `launchSigningFor` in
+   * `launcher/claude-launch.ts` chose), else `inbound`: the request's own credentials, and for a
+   * request that arrived with none, this process's key, then
+   * ANTHROPIC_API_KEY through the credential authority.
+   */
+  const defaultRequestSigning = (model: unknown): NativeSigning =>
+    options.nativeSigning ?? {
+      kind: "inbound",
+      fallbackKey: async () => {
+        if (anthropicApiKey) return anthropicApiKey;
+        try {
+          const auth = await credentials.getRequestAuth("native-anthropic", {
+            model: typeof model === "string" ? model : "",
+          });
+          return auth.headers["x-api-key"];
+        } catch (err) {
+          log(`[Native] no resolvable Anthropic credential: ${err}`);
+          return undefined;
+        }
+      },
+    };
+
+  // The Claude API launch signs every forwarded request with the user's key, so
+  // every one is metered: stats and claudish's cost line, each turn priced by
+  // its own model. The pricing lookup is registered first (a local read), or the
+  // first turn would be priced at the generic estimate.
+  let claudeApiMeter: ClaudeApiMeter | undefined;
+  if (options.nativeSigning?.kind === "launch-key") {
+    await warmPricingCache();
+    const mainModel = options.claudeApiMainModel ?? "";
+    claudeApiMeter = createClaudeApiMeter({
+      port,
+      mainModel,
+      contextWindow: mainModel ? claudeApiContextWindow(mainModel) : 0,
+    });
+  }
+
+  // Define handlers for different roles. Who signs each native request is set
+  // on its context (`setNativeSigning`); the handler holds no key.
   const nativeHandler = new NativeHandler(
-    anthropicApiKey,
+    undefined,
     options.advisorModels,
-    options.advisorCollector
+    options.advisorCollector,
+    claudeApiMeter
   );
 
   /**
@@ -406,15 +555,24 @@ export async function createProxyServer(
   // `--model` remap), no advisor wrapper.
   const advisorRuntime = options.advisorRuntime;
   const advisorPanel = advisorRuntime ? createAdvisorPanelGateway(advisorRuntime) : undefined;
-  const withAdvisor = (handler: ModelHandler, presence?: AdvisorPresenceMonitor): ModelHandler =>
+  const withAdvisor = (
+    handler: ModelHandler,
+    signing: NativeSigning,
+    presence?: AdvisorPresenceMonitor
+  ): ModelHandler =>
     withAdvisorSwap(
       handler,
       loadAdvisorSwapConfig(options.advisorModels, options.advisorCollector),
       {
         presence,
         ...(advisorPanel ? { panel: advisorPanel } : {}),
-        // Without a runtime no launch decision exists, so no bearer may sign.
-        ...(advisorRuntime ? { claude: { childAuth: advisorRuntime.childAuth } } : {}),
+        claude: {
+          // Without a runtime no launch decision exists, so no bearer may sign.
+          ...(advisorRuntime ? { childAuth: advisorRuntime.childAuth } : {}),
+          // A Claude member's key follows the request's signing: none on the
+          // Claude subscription, the launch key on the Claude API launch.
+          keyArm: advisorKeyArmFor(signing, { keyLookup: options.advisorKeyLookup !== false }),
+        },
       }
     );
   /**
@@ -485,17 +643,10 @@ export async function createProxyServer(
   for (const problem of routingRuleProblems(routingRuleSources)) {
     logStderr(`Warning: ${describeRoutingRuleProblem(problem)}`);
   }
-  // The fallback hop, resolved once beside the rules and passed to route() with
-  // them. Passing rules alone makes route() read NO default provider (its guard
-  // keeps this machine's setting out of tests), so before this every bare name the
-  // proxy routed fell back to `openrouter`, whatever `defaultProvider` said —
-  // `""` included. `--default-provider` reaches this through the env variable.
-  const effectiveFallbackProvider = effectiveDefaultProvider();
-
-  // Cache fallback handlers by target model string.
-  // No TTL/invalidation: claudish is ephemeral per session, so env changes
-  // (new API keys) take effect on next session start.
-  const fallbackHandlerCache = new Map<string, ModelHandler>();
+  // Cache fallback handlers by target model string. No TTL: claudish is ephemeral
+  // per session, so env changes (new API keys) take effect on next session start.
+  // The one invalidation is a chain built from the bundled recommended list.
+  const fallbackHandlerCache = bundledTaggedCache(new Map<string, ModelHandler>());
 
   // Detect the invocation mode for a given target model string.
   // Used to populate stats: how did the user specify this model?
@@ -521,18 +672,40 @@ export async function createProxyServer(
   // They are split off the resolved target once, here: everything below sees
   // the model alone, and the markers travel with the REQUEST
   // (`wireMarkerContext`), never with a cached handler or in a body.
-  const getHandlerForRequest = async (requestedModel: string): Promise<ModelHandler> => {
-    const out: { markers?: WireMarkers; refusal?: string } = {};
-    const handler = await resolveHandlerForRequest(requestedModel, out);
+  //
+  // `probeHopOrigin` is the probe's routed-hop mark, already filtered through
+  // `probeHopOriginOf`: always absent on a proxy that is not a probe proxy.
+  //
+  // `resolved.nativeModel` is set when the target was a `claude@<id>` spec: the
+  // native passthrough forwards the request's own model, so the caller rewrites
+  // it to the bare `<id>` before the handler sees it (Anthropic answers a
+  // `claude@` string with a 400).
+  const getHandlerForRequest = async (
+    requestedModel: string,
+    probeHopOrigin?: "routed",
+    resolved?: { nativeModel?: string; signing?: NativeSigning }
+  ): Promise<ModelHandler> => {
+    const out: RequestResolution = {};
+    const handler = await resolveHandlerForRequest(requestedModel, out, probeHopOrigin);
     if (out.refusal) return new RefusingHandler(out.refusal);
+    if (resolved && out.nativeModel) resolved.nativeModel = out.nativeModel;
+    if (resolved && out.signing) resolved.signing = out.signing;
     return out.markers && (out.markers.mode || out.markers.speed)
       ? new WireMarkerHandler(handler, out.markers)
       : handler;
   };
 
+  /** The routed-hop mark of one request: honoured on a probe proxy, absent anywhere else. */
+  const requestProbeHopOrigin = (c: Context): "routed" | undefined =>
+    probeHopOriginOf(c.req.header(PROBE_HOP_ORIGIN_HEADER), options.probeProxy);
+
+  /** Every listed spec of this launch's /model lineup, matched exactly. */
+  const lineupSpecs = new Set((options.modelLineup ?? []).map((row) => row.model));
+
   const resolveHandlerForRequest = async (
     requestedModel: string,
-    out: { markers?: WireMarkers; refusal?: string }
+    out: RequestResolution,
+    probeHopOrigin?: "routed"
   ): Promise<ModelHandler> => {
     // 1. Monitor Mode Override
     if (monitorMode) return nativeHandler;
@@ -541,6 +714,15 @@ export async function createProxyServer(
     // Priority: exact slot map > role mappings > default model (--model) > requested model (native)
     let target = requestedModel;
     let wasFromModelMap = false;
+    // True when this launch's configuration (slot map, role mapping or --model)
+    // chose the target, rather than the request passing its own model through.
+    let targetFromLaunch = false;
+
+    // 2-lineup. A /model pick of a listed model spec is routed as sent. Checked
+    // before the slot map, the role mappings (whose substring match would catch
+    // `or@anthropic/claude-opus-5` as `opus`) and the `--model` fallback (which
+    // would replace the pick with the start model).
+    const lineupMatched = lineupSpecs.has(requestedModel);
 
     // 2a. Exact slot-id map (claudish serve / Claude Desktop redirect).
     // Claude Desktop sends body.model = a Claude-recognized SLOT id; route it
@@ -551,22 +733,31 @@ export async function createProxyServer(
     // pipeline (explicit-provider path for pinned, auto-route + catalog
     // resolution for null-provider, native passthrough for claude-* reals).
     let slotMatched = false;
-    const slot = options.slotMap?.get(requestedModel);
+    const slot = lineupMatched ? undefined : options.slotMap?.get(requestedModel);
     if (slot) {
       target =
         slot.provider != null && slot.provider !== ""
           ? `${slot.provider}@${slot.model}`
           : slot.model;
       slotMatched = true;
+      targetFromLaunch = true;
       if (!options.quiet) {
         logStderr(`[Serve] slot ${requestedModel} → ${target}`);
       }
     }
 
+    // 2-claude-row. On a launch that lists providers and keeps the user's login
+    // with a Claude start model (or none), a Claude-named request is a row the
+    // user picked in /model: the `--model` fallback below must not replace it.
+    // A role mapping still catches it first.
+    const claudeRowPicked =
+      options.claudeRowsAsPicked === true && nativeRouteFor(requestedModel) !== null;
+
     const req = requestedModel.toLowerCase();
-    if (slotMatched) {
-      // Slot map already set `target` — skip the substring tier match and the
-      // --model fallback entirely so they can't override the exact mapping.
+    if (slotMatched || lineupMatched) {
+      // Slot map already set `target`, or the request names a listed spec — skip
+      // the substring tier match and the --model fallback entirely so they can't
+      // override it.
     } else if (modelMap) {
       // Role-specific mappings take highest priority
       if (req.includes("opus") && modelMap.opus) {
@@ -579,11 +770,40 @@ export async function createProxyServer(
         target = modelMap.haiku;
         wasFromModelMap = true;
       }
-      // Default model (--model) is fallback for all roles
-      else if (model) target = model;
-    } else if (model) {
+      // Default model (--model) is fallback for all roles, except a picked
+      // Claude row, which runs as requested with the launch's signing.
+      else if (model && !claudeRowPicked) target = model;
+      targetFromLaunch = wasFromModelMap || (Boolean(model) && !claudeRowPicked);
+    } else if (model && !claudeRowPicked) {
       // No role mappings at all - use default model
       target = model;
+      targetFromLaunch = true;
+    }
+
+    // A probe's routed mark applies to the spec the probe sent, never to one a
+    // slot, role or default model put in its place.
+    const requestHopOrigin: "routed" | undefined =
+      probeHopOrigin && !slotMatched && !wasFromModelMap && target === requestedModel
+        ? probeHopOrigin
+        : undefined;
+
+    // A `claude@` spec is checked whole, before its markers are split off: the
+    // Claude subscription honours no marker, no `:N` and no chain, and a
+    // `claude@` whose inner name Claude Code does not own is served by nothing.
+    // Refused here, it never reaches the routing below.
+    const claudeRefusal = claudeSubscriptionSpecRefusal(target);
+    if (claudeRefusal) {
+      out.refusal = claudeRefusal;
+      return nativeHandler;
+    }
+    // A spec on a custom endpoint name a Claude builtin took over would reach
+    // the builtin, not the user's endpoint: refused, naming the rename.
+    const shadowed = shadowedEndpointRefusal(
+      options.modelChain && target === options.modelChain[0] ? options.modelChain : [target]
+    );
+    if (shadowed) {
+      out.refusal = shadowed;
+      return nativeHandler;
     }
 
     try {
@@ -602,7 +822,14 @@ export async function createProxyServer(
 
     const invocationMode = detectInvocationMode(target, wasFromModelMap);
 
-    // 2a-chain. A PINNED CHAIN from a parent process.
+    // A parent's pin is a routed hop however many elements it has: the parent
+    // routed a bare name and handed the result down. Only the flag the parent
+    // sets says so; a spec the user typed, alone or in a `+` chain, is explicit.
+    const pinnedHopOrigin: "routed" | undefined = options.modelChainPinned ? "routed" : undefined;
+    const isPinnedSingleSpec =
+      pinnedHopOrigin !== undefined && !options.modelChain && target === model;
+
+    // 2a-chain. A `+` CHAIN, pinned by a parent process or typed by the user.
     //
     // `team` / `create_session` resolve the route in the parent and spawn
     // the child with explicit specs, because a bare name would make the child
@@ -628,12 +855,17 @@ export async function createProxyServer(
     //
     // Only the default `--model` carries a chain; a role-mapped target (opus /
     // sonnet / haiku) does not equal `modelChain[0]` and falls through untouched.
+    //
+    // Elements are routed hops only for a parent's pin (`modelChainPinned`). A
+    // chain the user typed is a list of explicit specs, each held to the explicit
+    // rule; a one-spec pin takes the ordinary path below with the same origin.
     if (options.modelChain && options.modelChain.length > 1 && target === options.modelChain[0]) {
       const cacheKey = `chain:${options.modelChain.join("+")}`;
       const cached = fallbackHandlerCache.get(cacheKey);
       if (cached) return cached;
 
       await ensureCatalogReady(5000);
+      const originAtStart = catalogOrigin();
       const candidates: FallbackCandidate[] = [];
       for (const spec of options.modelChain) {
         const parsed = parseModelSpec(spec);
@@ -645,8 +877,8 @@ export async function createProxyServer(
         ).target;
         const handler =
           parsed.provider === "openrouter"
-            ? getOpenRouterHandler(resolvedSpec, invocationMode)
-            : ((await getRemoteProviderHandler(resolvedSpec, invocationMode)) ??
+            ? getOpenRouterHandler(resolvedSpec, invocationMode, !pinnedHopOrigin)
+            : ((await getRemoteProviderHandler(resolvedSpec, invocationMode, pinnedHopOrigin)) ??
               getLocalProviderHandler(resolvedSpec, invocationMode));
         // A candidate that cannot be built is DROPPED, never fatal: the parent
         // credential-filtered this chain, so a miss here means the child's view
@@ -664,7 +896,7 @@ export async function createProxyServer(
       if (candidates.length > 0) {
         const resultHandler =
           candidates.length > 1 ? new FallbackHandler(candidates) : candidates[0].handler;
-        fallbackHandlerCache.set(cacheKey, resultHandler);
+        fallbackHandlerCache.set(cacheKey, resultHandler, originAtStart);
         if (!options.quiet && candidates.length > 1) {
           logStderr(
             `[Route] ${candidates.length} pinned providers for ${target}: ${candidates.map((c) => c.name).join(" → ")}`
@@ -680,10 +912,12 @@ export async function createProxyServer(
     //
     // Runs for EVERY provider, not just OpenRouter. It is one `aggregators[]`
     // lookup, so it answers `mm@minimax-m2.5` → `MiniMax-M2.5` (MiniMax's own
-    // api_official spelling, and their API is case-sensitive) and
-    // `ag@gemini-3.6-flash` → `gemini-3.6-flash-high` with the same code path
-    // that already handled `or@qwen3-coder-next`. Gating it to one provider was
-    // why every other provider grew its own bespoke translation.
+    // api_official spelling, and their API is case-sensitive) with the same code
+    // path that already handled `or@qwen3-coder-next`. Gating it to one provider
+    // was why every other provider grew its own bespoke translation. An id the
+    // connection's effort map (`modelIdEffort`) publishes is kept as typed. For a
+    // base name the lookup returns the base wire id; the effort-specific id is
+    // picked later from the effort map (`chooseConnectionModelId`).
     //
     // Safe to run unconditionally: a model the catalog doesn't know — a local
     // GGUF, a custom endpoint's private id — resolves to null and passes
@@ -716,7 +950,9 @@ export async function createProxyServer(
     // spellings this single rewrite could never produce.
     {
       const parsedTarget = parseModelSpec(target);
-      if (parsedTarget.isExplicitProvider) {
+      // `claude@<id>` is the native decision of `<id>`: Claude Code serves it, so
+      // there is no wire id to look up.
+      if (parsedTarget.isExplicitProvider && proxyRouteDecision(target).type !== "native") {
         await ensureCatalogReady(5000);
         const outcome = resolveTargetForCatalog(
           target,
@@ -740,16 +976,29 @@ export async function createProxyServer(
     // other decision falls through to steps 3-7 below.
     {
       const decision = proxyRouteDecision(target);
+      // `claude@<id>`: the Claude subscription, on the native passthrough with the
+      // request's model rewritten to the bare `<id>`. A bare native name reaches
+      // the same handler at step 6.
+      if (decision.type === "native" && parseModelSpec(target).isExplicitProvider) {
+        out.nativeModel = decision.route.modelSpec;
+        // `claude@` names the Claude subscription: never signed with a key,
+        // whatever the launch.
+        out.signing = LOGIN_ONLY_SIGNING;
+        return nativeHandler;
+      }
       if (decision.type === "bare") {
         const cacheKey = `fallback:${target}`;
-        if (fallbackHandlerCache.has(cacheKey)) {
-          return fallbackHandlerCache.get(cacheKey)!;
-        }
+        const cachedChain = fallbackHandlerCache.get(cacheKey);
+        if (cachedChain) return cachedChain;
 
         // Ensure catalog is warm before route() builds OpenRouter modelSpecs.
         await ensureCatalogReady(5000);
+        const originAtStart = catalogOrigin();
 
-        const plan = await route(decision.model, effectiveRoutingRules, effectiveFallbackProvider);
+        // "resolve": rules alone make route() read no default provider, and this
+        // decision needs the machine's setting. Asked per decision, so a key added
+        // mid-session counts for a name not yet in the handler cache.
+        const plan = await route(decision.model, effectiveRoutingRules, "resolve");
         if (plan.kind === "ok") {
           const chain = [plan.primary, ...plan.fallbacks];
           const candidates: FallbackCandidate[] = [];
@@ -758,7 +1007,11 @@ export async function createProxyServer(
             if (candidate.provider === "openrouter") {
               handler = getOpenRouterHandler(candidate.modelSpec, invocationMode);
             } else {
-              handler = await getRemoteProviderHandler(candidate.modelSpec, invocationMode);
+              handler = await getRemoteProviderHandler(
+                candidate.modelSpec,
+                invocationMode,
+                "routed"
+              );
             }
             if (handler) {
               candidates.push({
@@ -773,9 +1026,13 @@ export async function createProxyServer(
             const resultHandler =
               candidates.length > 1 ? new FallbackHandler(candidates) : candidates[0].handler;
 
-            fallbackHandlerCache.set(cacheKey, resultHandler);
+            fallbackHandlerCache.set(cacheKey, resultHandler, originAtStart);
 
-            const routeLine = `[Route] ${candidates.length} ${candidates.length === 1 ? "provider" : "providers"} for ${decision.model}: ${candidates.map((c) => c.name).join(" → ")}`;
+            const routeSource =
+              originAtStart === "bundled"
+                ? ` (bundled recommended list, ${bundledProvenance()?.generationId ?? "unknown"})`
+                : "";
+            const routeLine = `[Route] ${candidates.length} ${candidates.length === 1 ? "provider" : "providers"} for ${decision.model}: ${candidates.map((c) => c.name).join(" → ")}${routeSource}`;
             if (!options.quiet && candidates.length > 1) {
               logStderr(routeLine);
             } else {
@@ -812,7 +1069,13 @@ export async function createProxyServer(
     }
 
     // 4. Check for Remote Provider (g/, gemini/, oai/, openai/, mmax/, mm/, kimi/, moonshot/, glm/, zhipu/)
-    const remoteHandler = await getRemoteProviderHandler(target, invocationMode);
+    // A routed origin (a parent's pin, or a probe proxy's routed mark) builds the
+    // hop as step 2c does; the handler set caches routed and explicit apart.
+    const remoteHandler = await getRemoteProviderHandler(
+      target,
+      invocationMode,
+      isPinnedSingleSpec ? pinnedHopOrigin : requestHopOrigin
+    );
     if (remoteHandler) return remoteHandler;
 
     // 5. Check for Local Provider (ollama/, lmstudio/, vllm/, or URL)
@@ -827,7 +1090,18 @@ export async function createProxyServer(
     const isNative = !target.includes("/") && !hasExplicitProvider;
 
     if (isNative) {
-      // If we mapped to a native string (unlikely) or passed through
+      // If we mapped to a native string (unlikely) or passed through. A native
+      // Claude name this launch's own mapping chose is the Claude subscription:
+      // on an `inbound` launch it is signed `login-only` unless the launch opted
+      // into API billing. A request passing its own model through keeps the
+      // launch's signing.
+      if (
+        targetFromLaunch &&
+        (options.nativeSigning?.kind ?? "inbound") === "inbound" &&
+        !options.apiBillingOptIn
+      ) {
+        out.signing = LOGIN_ONLY_SIGNING;
+      }
       return nativeHandler;
     }
 
@@ -880,8 +1154,13 @@ export async function createProxyServer(
       }
     }
 
-    // 7. OpenRouter Handler (default for any model with "/" or explicit OpenRouter spec)
-    return getOpenRouterHandler(target, invocationMode);
+    // 7. OpenRouter Handler (default for any model with "/" or explicit OpenRouter spec).
+    // An explicit `openrouter@` spec that is not a routed hop is named, so the
+    // bundled recommended list's offline refusal applies to it.
+    const hopOrigin = isPinnedSingleSpec ? pinnedHopOrigin : requestHopOrigin;
+    const named =
+      hasExplicitProvider && parseModelSpec(target).provider === "openrouter" && !hopOrigin;
+    return getOpenRouterHandler(target, invocationMode, named);
   };
 
   const app = new Hono();
@@ -1103,10 +1382,30 @@ export async function createProxyServer(
     return [...seen];
   })();
 
+  /**
+   * A launch with listing entries advertises exactly its /model lineup, each row
+   * with the label it has in /model. Claude Code's own `/model` does not read
+   * this route (it reads `modelPicker`); other clients of the proxy do. A label
+   * is upstream text, so it reaches the body only through `redactForClient`,
+   * applied per request so a signing value leased since startup is covered.
+   */
+  const lineupModels = () =>
+    (options.modelLineup ?? []).map((row) => ({
+      id: row.model,
+      type: "model",
+      object: "model",
+      display_name: redactForClient(row.label),
+      created: MODEL_LIST_CREATED,
+      owned_by: "claudish",
+    }));
+
   app.get("/v1/models", (c) => {
     // Slot mode wins whenever `serve` supplied ids: Claude Desktop only
     // recognizes the slot ids, and this branch must stay byte-identical to what
     // it has always returned.
+    if (servedSlotIds.length === 0 && options.modelLineup !== undefined) {
+      return c.json({ object: "list", has_more: false, data: lineupModels() });
+    }
     const ids = servedSlotIds.length > 0 ? servedSlotIds : discoverableModelIds;
     return c.json({
       object: "list",
@@ -1115,7 +1414,7 @@ export async function createProxyServer(
         id,
         object: "model",
         type: "model",
-        created: 1716000000,
+        created: MODEL_LIST_CREATED,
         owned_by: "claudish",
       })),
     });
@@ -1190,62 +1489,50 @@ export async function createProxyServer(
   // Token counting
   app.post("/v1/messages/count_tokens", async (c) => {
     try {
-      const body = await c.req.json();
+      // Recorded with its parse, as on `/v1/messages`, so the native branch can
+      // send Claude Code's own bytes.
+      const rawBody = await c.req.text();
+      const body = JSON.parse(rawBody);
+      recordInboundBody(c, rawBody, body);
       if (typeof body?.model !== "string" || body.model.length === 0) {
         return c.json(wrapAnthropicError(400, "missing required field: model"), 400);
       }
-      const handler = await getHandlerForRequest(body.model);
+      const resolved: { nativeModel?: string; signing?: NativeSigning } = {};
+      const handler = await getHandlerForRequest(body.model, requestProbeHopOrigin(c), resolved);
+      if (resolved.nativeModel) body.model = resolved.nativeModel;
 
       // If native, we just forward. OpenRouter needs estimation.
       if (handler instanceof NativeHandler) {
-        // Signed the SAME WAY `/v1/messages` is, and for the same reason.
+        // Forwarded the SAME WAY `/v1/messages` is: Claude Code's own headers,
+        // its `?beta=true` and its body bytes, signed by the same rule
+        // (`NativeSigning`): on `inbound`, the caller's own credentials first
+        // (Claude Code injects them), then this process's key, and only then
+        // the credential authority. Every credential sent goes on the request's
+        // signing lease, so a log line or an echoed upstream body that quotes it
+        // is redacted by value.
         //
-        // This used to send `x-api-key` and nothing else, so a user on a
-        // claude.ai subscription — who has no API key at all — sent an UNSIGNED
-        // count_tokens to api.anthropic.com and got a 401 that was then
-        // published to the client as a 200 with `{"type":"error",…}` in the
-        // body, because the upstream status was discarded by `c.json(await
-        // res.json())`. Claude Code read that as a token count of undefined.
-        //
-        // Precedence mirrors NativeHandler.handle: the caller's own credentials
-        // first (Claude Code injects them), then this process's key, and only
-        // then the credential authority.
-        const inbound = c.req.header();
-        const headers: Record<string, string> = {
-          "Content-Type": "application/json",
-          "anthropic-version": inbound["anthropic-version"] || "2023-06-01",
-        };
-        if (inbound.authorization) headers.authorization = inbound.authorization;
-        if (inbound["x-api-key"]) headers["x-api-key"] = inbound["x-api-key"];
-        if (inbound["anthropic-beta"]) headers["anthropic-beta"] = inbound["anthropic-beta"];
-        if (!inbound.authorization && !inbound["x-api-key"]) {
-          let fallbackKey = anthropicApiKey;
-          if (!fallbackKey) {
-            try {
-              const auth = await credentials.getRequestAuth("native-anthropic", {
-                model: body.model,
-              });
-              fallbackKey = auth.headers["x-api-key"];
-            } catch (err) {
-              log(`[CountTokens] no resolvable Anthropic credential: ${err}`);
-            }
-          }
-          if (fallbackKey) headers["x-api-key"] = fallbackKey;
-        }
-        // Every credential this count sends — the inbound bearer or key, or the
-        // resolved fallback key — goes on the request's signing lease, as
-        // `NativeHandler` does, so a log line or an echoed upstream body that
-        // quotes it is redacted by value.
-        addSigningSecrets(c, credentialValuesFromRequest(headers));
-
-        const res = await fetch(
+        // A subscription user has no API key at all, so a count signed only by
+        // key would reach api.anthropic.com unsigned and answer 401. A Claude
+        // subscription count with no login is refused here, with no upstream call.
+        const forward = await buildForwardRequest(
+          c,
+          body,
           resolveUpstreamUrl("https://api.anthropic.com/v1/messages/count_tokens"),
-          {
-            method: "POST",
-            headers,
-            body: JSON.stringify(body),
-          }
+          resolved.signing ?? defaultRequestSigning(body.model)
         );
+        if ("refused" in forward) {
+          log(`[CountTokens] refused: ${forward.refused}`);
+          return c.json(
+            wrapAnthropicError(401, redactForClient(forward.refused), "authentication_error"),
+            401
+          );
+        }
+
+        const res = await fetch(forward.url, {
+          method: "POST",
+          headers: forward.headers,
+          body: forward.body,
+        });
 
         // An auth failure is NOT a token count. Fall back to the local estimate
         // rather than handing the client an error object shaped like a success:
@@ -1294,7 +1581,12 @@ export async function createProxyServer(
     // that 500 is marked `UNHANDLED_ERROR_HEADER`, like `app.onError`'s.
     let handlerThrew = false;
     try {
-      const body = await c.req.json();
+      // The body text is recorded with its parse before anything reads or
+      // changes the parsed object, so the native passthrough can send Claude
+      // Code's own bytes while the payload is still what they parse to.
+      const raw = await c.req.text();
+      const body = JSON.parse(raw);
+      recordInboundBody(c, raw, body);
       // Request-metadata trace (debug log only — the [RequestMeta] prefix is
       // NOT structural-log-worthy, so it never reaches the always-on redacted
       // log). Captures the three fields claudish otherwise never reads, to
@@ -1320,8 +1612,19 @@ export async function createProxyServer(
       if (!monitorMode && options.classifier?.enabled) {
         if (isAutoModeClassifierRequest(body)) {
           classifierHits++;
+          const classifierModel =
+            options.classifier.model ?? implicitAnthropicTierEntry("sonnet")?.modelId;
+          if (!classifierModel) {
+            // Refused, never forwarded or routed on: the body still names the main
+            // loop's model, and the classifier must run on a real Claude model.
+            log("[Classifier] refused: no model named and no Sonnet in the cloud models catalog");
+            return c.json(
+              wrapAnthropicError(400, NO_CLASSIFIER_MODEL_MESSAGE, "invalid_request_error"),
+              400
+            );
+          }
           log(
-            `[Proxy] classifier passthrough: auto-mode permission classifier → native Anthropic (model ${body.model} → ${options.classifier.model})`
+            `[Classifier] auto-mode permission classifier → native Anthropic (model ${body.model} → ${classifierModel})`
           );
           // A marker hit whose SHAPE does not match is the false-positive
           // direction: some other request began a system block with the monitor
@@ -1341,11 +1644,17 @@ export async function createProxyServer(
           // Rewrite onto the native Claude model, preserving its thinking
           // configuration (see classifier-passthrough.ts — deleting it turns
           // adaptive thinking ON). Log first: it reads the original body.model.
-          rewriteClassifierForNative(body, options.classifier.model);
+          rewriteClassifierForNative(body, classifierModel);
+          // Signed by the LAUNCH's rule, never a hard-wired `inbound`: on a Claude
+          // subscription launch the classifier carries the login or is refused,
+          // and on a foreign-model launch it keeps the user's own credential.
+          const classifierSigning = defaultRequestSigning(body.model);
+          setNativeSigning(c, classifierSigning);
+          if (options.nativeAccountPool) setNativePoolScope(c, options.nativeAccountPool);
           // Wrapped like every other request so the advisor work NativeHandler
           // used to do here still happens; not counted by the absent-tool
           // monitor, which watches the main loop.
-          return await withAdvisor(nativeHandler).handle(c, body);
+          return await withAdvisor(nativeHandler, classifierSigning).handle(c, body);
         }
         // Marker missed on a classifier-shaped request: detection is a string
         // match against a prompt Anthropic can reword without notice, and it
@@ -1365,10 +1674,17 @@ export async function createProxyServer(
       // The advisor wrapper goes on the RESOLVED handler (FallbackHandler
       // included), once per request, around the hooks. See `withAdvisor` and
       // `withRequestHooks` above.
-      const handler = withAdvisor(
-        withRequestHooks(await getHandlerForRequest(body.model)),
-        advisorPresence
+      const resolved: { nativeModel?: string; signing?: NativeSigning } = {};
+      const resolvedHandler = await getHandlerForRequest(
+        body.model,
+        requestProbeHopOrigin(c),
+        resolved
       );
+      const signing = resolved.signing ?? defaultRequestSigning(body.model);
+      setNativeSigning(c, signing);
+      if (options.nativeAccountPool) setNativePoolScope(c, options.nativeAccountPool);
+      const handler = withAdvisor(withRequestHooks(resolvedHandler), signing, advisorPresence);
+      if (resolved.nativeModel) body.model = resolved.nativeModel;
 
       // Route. The `await` is load-bearing: `return handler.handle(...)` hands
       // the promise back BEFORE it settles, so a rejection escapes this
@@ -1491,6 +1807,9 @@ export async function createProxyServer(
       // in-process, and would otherwise carry a stale episode — and its stale
       // banner — across the rebuild.
       closeAllEpisodes();
+      // This proxy's session totals end with it: its handlers' trackers wrote
+      // the file keyed by `port`, and a later proxy on that port starts at zero.
+      clearTokenFileTotals(resolveTokenFilePath(port));
     },
     classifierStats: () => ({
       enabled: options.classifier?.enabled ?? false,
@@ -1510,11 +1829,17 @@ export async function createProxyServer(
       // any whose left-of-@ matches the slug, plus any using the slug as
       // a legacy prefix (e.g. "ollama/llama3"). Both forms route to the
       // same transport so both need invalidation.
-      const matches = (k: string) =>
-        k === providerSlug ||
-        k.startsWith(`${providerSlug}@`) ||
-        k.startsWith(`${providerSlug}/`) ||
-        k.startsWith(`${providerSlug}:`);
+      const matches = (key: string) => {
+        const k = key.startsWith(ROUTED_HANDLER_KEY_PREFIX)
+          ? key.slice(ROUTED_HANDLER_KEY_PREFIX.length)
+          : key;
+        return (
+          k === providerSlug ||
+          k.startsWith(`${providerSlug}@`) ||
+          k.startsWith(`${providerSlug}/`) ||
+          k.startsWith(`${providerSlug}:`)
+        );
+      };
       for (const k of [...localProviderHandlers.keys()]) {
         if (matches(k)) localProviderHandlers.delete(k);
       }

@@ -18,6 +18,7 @@ import { waitNoOrphans } from "../pane/test-helpers/hermetic-env.js";
 import { useBlackboxEnv } from "../test-helpers/blackbox-env.js";
 import {
   MAGMUX_AVAILABLE,
+  MCP_START_HOOK_MS,
   McpServer,
   NO_MAGMUX_MESSAGE,
   type ToolResult,
@@ -43,6 +44,11 @@ const CAPABILITIES = [
   "capture_spans",
   "resize",
   "allowance",
+  "scroll",
+  "transcript",
+  "replay",
+  "view",
+  "allowance-render",
 ];
 const SLOT_STATES = [
   "STARTING",
@@ -54,8 +60,9 @@ const SLOT_STATES = [
   "CANCELLED",
   "TIMEOUT",
   "EMPTY",
+  "SHAPE_MISMATCH",
 ];
-const TERMINAL_STATES = ["COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "EMPTY"];
+const TERMINAL_STATES = ["COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "EMPTY", "SHAPE_MISMATCH"];
 const FAILURE_REASONS = [
   "cancelled",
   "timeout",
@@ -88,10 +95,12 @@ const SLOT_ROW_KEYS = [
   "reason_detail",
   "slot",
   "state",
+  "task_type",
   "tokens_in",
   "tokens_out",
   "tool_calls",
   "turns_completed",
+  "view",
 ].sort();
 const TEAM_RUN_ROW_KEYS = [
   "finished_at",
@@ -103,8 +112,8 @@ const TEAM_RUN_ROW_KEYS = [
   "started_at",
   "state",
 ].sort();
-const CAPTURE_KEYS = ["cols", "cursor", "final", "lines", "rows", "seq"].sort();
-const UNCHANGED_KEYS = ["final", "seq", "unchanged"];
+const CAPTURE_KEYS = ["cols", "cursor", "final", "lines", "rows", "seq", "view"].sort();
+const UNCHANGED_KEYS = ["final", "seq", "unchanged", "view"];
 const TEAM_CANCEL_KEYS = ["path", "results", "run_id"];
 /** §4.1 `run` row of the table: the start answer's keys. */
 const RUN_START_KEYS = [
@@ -146,7 +155,7 @@ async function startServer(): Promise<McpServer> {
 beforeEach(async () => {
   layout = makeTempLayout("bbteam");
   server = await startServer();
-});
+}, MCP_START_HOOK_MS);
 
 afterEach(async () => {
   await server.close();
@@ -202,7 +211,7 @@ function expectSlotRowTyped(row: Json): void {
     expect(row.idle_seconds).toBeNull();
     expect(row.activity).toBeNull();
   }
-  if (["FAILED", "EMPTY", "CANCELLED", "TIMEOUT"].includes(row.state as string)) {
+  if (["FAILED", "EMPTY", "SHAPE_MISMATCH", "CANCELLED", "TIMEOUT"].includes(row.state as string)) {
     expect(row.reason).not.toBeNull();
     expect(isStrOrNull(row.reason_detail)).toBe(true);
   } else {
@@ -348,7 +357,7 @@ describe.skipIf(!MAGMUX_AVAILABLE)(
         const same = ok(
           await team({ mode: "capture", path, slot, since_seq: final.seq as number })
         );
-        expect(same).toEqual({ unchanged: true, seq: final.seq, final: true });
+        expect(same).toEqual({ unchanged: true, seq: final.seq, final: true, view: null });
       },
       T_TEST
     );
@@ -357,7 +366,7 @@ describe.skipIf(!MAGMUX_AVAILABLE)(
 
 describe.skipIf(!MAGMUX_AVAILABLE)("require_pattern and min_output_bytes (FR6)", () => {
   test(
-    "require_pattern NEGATIVE control → EMPTY shape_mismatch, POSITIVE control → COMPLETED, mixed → partial",
+    "require_pattern NEGATIVE control → SHAPE_MISMATCH shape_mismatch, POSITIVE control → COMPLETED, mixed → partial",
     async () => {
       // negative: a pattern the fake's answer can never contain
       const neg = join(layout.cwd, "pattern-negative");
@@ -370,7 +379,7 @@ describe.skipIf(!MAGMUX_AVAILABLE)("require_pattern and min_output_bytes (FR6)",
       const negSlot = (negStart.slots as Record<string, string>)["fake-answer"] as string;
       const negDone = await waitSettled(neg);
       const negRow = slotRow(negDone, negSlot);
-      expect(negRow.state).toBe("EMPTY");
+      expect(negRow.state).toBe("SHAPE_MISMATCH");
       expect(negRow.reason).toBe("shape_mismatch");
       expect((negDone.run as Json).outcome).not.toBe("ok");
 
@@ -407,7 +416,7 @@ describe.skipIf(!MAGMUX_AVAILABLE)("require_pattern and min_output_bytes (FR6)",
       expect(good.model).toBe("fake-answer");
       expect(bad.model).toBe("fake-no_shape");
       expect(good.state).toBe("COMPLETED");
-      expect(bad.state).toBe("EMPTY");
+      expect(bad.state).toBe("SHAPE_MISMATCH");
       expect(bad.reason).toBe("shape_mismatch");
       expect((mixDone.run as Json).outcome).toBe("partial");
     },
@@ -701,7 +710,7 @@ describe.skipIf(!MAGMUX_AVAILABLE)("capture (§8 D, NFR2)", () => {
       );
       if (same.unchanged === true) {
         expect(keys(same)).toEqual(UNCHANGED_KEYS);
-        expect(same).toEqual({ unchanged: true, seq: higher.seq, final: false });
+        expect(same).toEqual({ unchanged: true, seq: higher.seq, final: false, view: null });
       } else {
         expect(same.seq as number).toBeGreaterThan(higher.seq as number);
       }

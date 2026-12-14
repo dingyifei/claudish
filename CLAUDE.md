@@ -9,9 +9,10 @@ lives in `ROADMAP.md`.
 
 ## Where the rationale lives — all files below are in `ai-docs/architecture/`
 
-- `routing.md` — `provider@model` syntax, every provider prefix, why MCP tools remove an unrequested `provider@` (`user_required_provider`) and refuse a bare name outside the recommended list (`unknown_model` / `not_recommended`, `user_required_model`), catalog-gathered route candidates and their tier order, `defaultProvider` as the fallback position, the derived picker provider list, `SUBSCRIPTION_PROVIDERS`, local models
-- `wire.md` — every request built from the connection's catalog `wire` + route registry (no model-name rules anywhere); clamp / borrow-and-drop / try-in-turn; the first-run refusal trap; `+pro` vs the `+` chain separator; custom endpoints' declared wire; recommended effort (the efforts sidecar, shown by MCP `list_models`; a call with no effort answers `needs_effort`; the calling agent passes one effort per model); read before touching `connection-*.ts`, `wire-*.ts`, step 5w, or any limit/reasoning field
-- `adapters.md` — Layers 1–3, stream parsers, error classification and retry, the 400 remap, why Gemini tool schemas need `items` on every array; Codex zero-delta tool calls, the `parallel` wrapper, the Responses leg/turn split with in-turn retry and the 150 s stall guard, and the non-streamed SSE-error contract (`x-claudish-stream-failure`); the signing-value registry (exact-value redaction of the credentials a request signed with, its leases and the sink table) and an internal call's abort signal and every reach point. Read before adding any log or client-body sink of upstream text
+- `routing.md` — `provider@model` syntax, every provider prefix, why MCP tools remove an unrequested `provider@` (`user_required_provider`) and refuse a bare name outside the recommended list (`unknown_model` / `not_recommended`, `user_required_model`), catalog-gathered route candidates and their tier order, `defaultProvider` as the fallback position, the derived picker provider list, `SUBSCRIPTION_PROVIDERS`, local models; a Claude model's two routes, the Claude subscription (`claude@`, a bare Claude name) and the Claude API (`anthropic@`/`a@`/`api@`), and the display-only comparison routes `--probe` lists for a bare Claude name
+- `routing-rulebook.md` — the numbered routing rules (RB-1 to RB-31), each with the files it polices and the test that tells its cases apart. The release routing review (`bun run review:routing`) reads it. Read before changing how any setup builds a chain
+- `wire.md` — every request built from the connection's catalog `wire` + route registry (no model-name rules anywhere); clamp / borrow-and-drop / try-in-turn; the first-run refusal trap; `+pro` vs the `+` chain separator; custom endpoints' declared wire; recommended effort (the efforts sidecar, shown by MCP `list_models`; a call with no effort answers `needs_effort`; the calling agent passes one effort per model); speed: `#<speed>`, Claude Code `/fast` and its two launch gates, the Codex `service_tier` from the account's `/models` (step 5s); read before touching `connection-*.ts`, `wire-*.ts`, step 5w, or any limit/reasoning field
+- `adapters.md` — Layers 1–3, stream parsers, error classification and retry, the 400 remap, why Gemini tool schemas need `items` on every array; Codex zero-delta tool calls, the `parallel` wrapper, the Responses leg/turn split with in-turn retry and the 150 s stall guard, and the non-streamed SSE-error contract (`x-claudish-stream-failure`); the signing-value registry (exact-value redaction of the credentials a request signed with, its leases and the sink table) and an internal call's abort signal and every reach point; who signs a native request (`NativeSigning`: `inbound`, `login-only` and its 401, `launch-key`) and the Claude API meter; the identity scrub (step 2a: which injected text loses Claude Code's identity, which never changes, the real-Claude exception, Antigravity's own header), the system-prompt passages Antigravity's server answers 429 to (step 2a', with the replay measurement), the `antigravity` tool-name alias (step 2b), inline system messages kept at their position (step 2c) and a `ToolSearch` result's `tool_reference` sent as a sentence (step 2d). Read before adding any log or client-body sink of upstream text, or touching `anthropic-forward.ts`, `native-handler.ts`, `identity-filter.ts`, `provider-refused-text.ts`, `tool-name-alias.ts`, `inline-system.ts` or `tool-reference-text.ts`
 - `code-mode.md` — `--code-mode` for `openai-codex`: one `exec` tool running JavaScript in a QuickJS sandbox, nested calls relayed as `tool_use` blocks; the decision order, lite/classic shapes and the lite → classic fallback, step 5r resume and tombstones, the input builder, store byte caps, and the sandbox limits (a 32 MiB heap limit does NOT bound wasm memory). Read before editing `code-mode/`, step 5d/5r, or the leg parser's exec handling
 - `network-recovery.md` — the two-tier connection hold: the DERIVED deadline (`API_TIMEOUT_MS`, not a
   watchdog), why tier 2 answers 503 and never 429, why the banner is magmux's `overlay` and never a
@@ -21,7 +22,8 @@ lives in `ROADMAP.md`.
   the owner-created inbox, the `SETTLING` hold and turn chains, the interactive driver, and the
   harness-conformance supervisor with its plan-mode measurement. Read before editing `hooks/`, a stream
   parser's raw tap, or the settle path. User guide: `docs/advanced/hooks.md`
-- `advisor.md` — `--advisor` for any main model: independent of `--monitor`, decorator on the routed handler, ids by tool name, retained session state, stub paths S1-S10 and the record fields, Claude Code's gates; panel routing through `planAdvisorModel` + `buildAdvisorChains` before the port (no lazy path), the advisor handler set, the never-served panel gateway, stickiness, and the Claude rule (login only where `childAuthControl` says claudish controls the child's auth, S0 request shape, the 429 "Error" shape refusal); read before editing advisor, decorator, panel gateway, `planAdvisorModel`/`buildAdvisorChains`, monitor-launch or native-auth code
+- `advisor.md` — `--advisor` for any main model: independent of `--monitor`, decorator on the routed handler, ids by tool name, retained session state, stub paths S1-S10 and the record fields, Claude Code's gates; panel routing through `planAdvisorModel` + `buildAdvisorChains` before the port (no lazy path), the advisor handler set, the never-served panel gateway, stickiness, and the Claude rule (login only where `childAuthControl` says claudish controls the child's auth, S0 request shape, the 429 "Error" shape refusal, the key arm that follows the native signing: none on the Claude subscription, the launch key on the Claude API launch); read before editing advisor, decorator, panel gateway, `planAdvisorModel`/`buildAdvisorChains`, monitor-launch or native-auth code
+- `settings-env.md` — a settings `env` block overwrites the environment claudish gives Claude Code; why a proxy-auth launch is marked host-managed and withholds first-party trust, and why a launch that keeps the user's login is not; the two Claude launches (the Claude API child holds only claudish's placeholder token under the host marker alone, measured on Claude Code 2.1.323; the Claude subscription launch is refused when a settings layer would hand it an API key); read before changing the child's environment or `launcher/claude-launch.ts`
 - `providers/devin.md`, `providers/grok-subscription.md`, `providers/antigravity.md`, `providers/qwen-alibaba.md` — one per reverse-engineered provider
 - `providers/meta-muse-code.md`: `muse@` on a Muse Code subscription and its metered sibling `meta@`: the mint
   as entitlement evidence (per process, on 401, 30-min TTL), the Muse Keychain item read only by an
@@ -37,21 +39,38 @@ lives in `ROADMAP.md`.
   box located by the cursor, no width cap), settle on `turn_duration` (32 s quiet path gated
   on Stop hooks), prompt delivery by file with read coverage, boot dialogs never accepted, the pane
   watcher and identity-checked reap, socket traps, one level of nesting (`CLAUDISH_PANE_CHILD` kept,
-  the nested refusal), the frozen mod contract v1, the session registry read as telemetry (and why no
-  in-child mod or argv prompt). Read before editing `pane/`, team spawn or MCP session spawn
+  the nested refusal), replay panes (read-only `claude --resume`, the allowlisted environment, box
+  before dialog), the frozen mod contract v1, the session registry read as telemetry (and why no
+  in-child mod or argv prompt). Read before editing `pane/` (`pane/replay-pane.ts` and
+  `pane/pane-reap.ts` included), team spawn or MCP session spawn
+- `view-transport.md` — sessions as native herdr items: one magmux per session and only its
+  read-only `.view` socket published (`--view-sock`, the two-socket check), the local view socket
+  `claudish.view.v1` (ops, roles, what a viewer may never do), the two-stage change gate (no timers
+  while idle), view claims (only Claude Code holds a view, 10 s TTL; a local viewer only watches), replays
+  shared across servers under a kernel `flock` handed to magmux at fd 3, claudish opening nothing
+  in herdr terminal (the Claude Code mod shows sessions; `claudish view` by hand in any pane),
+  herdr 0.9.5 answering one request per connection, the Herdr.app mod, and the `HERDR_*`/`HC_*`
+  strip. Read before editing `view/`, `herdr/`,
+  `pane/view-contract.ts`, `pane/view-socket.ts`, the magmux argv or floor, or
+  `isStrippedFromChildEnv`
 - `custom-endpoints.md`, `predefined-endpoints.md` — user config; the 25-vendor bundled catalog
 - `onepassword.md` — secret resolution, the four denial causes, the handshake lock, route pinning
-- `keychain.md` — the macOS Keychain backend: enumerate-for-presence vs read-for-value, the `security` traps, the Providers-tab write/delete
+- `keychain.md` — the macOS Keychain backend: enumerate-for-presence vs read-for-value, read-at-use keys (`vaultKeyReadAtUse`, never written into `process.env`; the Claude API), the `security` traps, the Providers-tab write/delete
 - `credential-files.md` — a long-lived process follows its credential FILE: stat-and-reload on change, the four disk states and why "unreadable" never signs a user out, compare-and-set on the refresh-token lineage so a refresh cannot undo a login. Read before touching `credential-file.ts`, a file-backed OAuth login (`grok-oauth.ts`, `kimi-oauth.ts`, `devin-credentials.ts`) or adding one
-- `accounts.md` — multi-subscription account pools (Codex pool on the request path; Phase 2a shipped in v14.5.0, Phase 2b gated on D8): HTTP quota rotation and the transient 429 when retry is spent, the three availability projections, the fail-closed account list, availability from configuration never stored material, no metered fall-through, the refresh gate that never runs unlocked, decisions 1–11, Claude Code's OAuth facts; row ids in `accounts-validation.md`. Read before editing `auth/accounts/`, the Codex credential or transport, the refresh lock, or the native handler's account swap
+- `accounts.md` — multi-subscription account pools (Codex pool on the request path; Phase 2a shipped in v14.5.0, Phase 2b gated on D8; the Claude pool and `switch claude`, Phases 3 and 4, built; the account verbs `login|add|remove|switch|usage|stats` over one capability table, the `not supported` line, verb-or-prompt, exit codes): HTTP quota rotation and the transient 429 when retry is spent, the three availability projections, the fail-closed account list, availability from configuration never stored material, no metered fall-through, the refresh gate that never runs unlocked, decisions 1–13; the Claude pool as built (the owner rule and its two layers, `commitOwnership`, the item binding, which launches pool, inbound attribution, the unreadable list forwarded unpooled, the swap and its one retry, the harness field, adoption and the `add`/`login`/row verbs); switching Claude Code's login (the steps and their caps, the crash and recovery table, the accepted gaps; `oauthAccount` in Claude Code's config file, the kept blocks, the success rule, `checking Claude Code's login` when the two records disagree, `log in again` only for a rejected stored login; the second writer, `approvedAccountMoves`; refused switches and `switchBlocked`); Claude Code's OAuth facts as of 2.1.332 (locks replaced after 60 s and 15 s) and Claude Code as a black box (data facts only, never its binary; the nightly probe); the rollback of a switch whose read-back is not T; the legacy Codex file move into the Keychain (MTL-372); row ids in `accounts-validation.md`. Read before editing `auth/accounts/`, `claude-code-credentials.ts`, `claude-code-facts.ts`, the Codex credential or transport, the refresh lock, or the native handler's account swap
 - `allowance.md` — the allowance model on the Codex pool: the usage ledger (numbers, closed sets,
   pattern-checked ids only), the pure `allowance/` module and its enforced purity, the one `Strategy`
   interface (`sticky` default, opt-in `ebr` / `lookahead`), every adversarial trace with its figures,
   the tournament gate no strategy has passed yet, gap alerts and their measured budgets, and why
-  alerts under `lookahead` simulate `ebr`. Read before editing `auth/accounts/allowance/`, `ledger/`,
-  `allowance-service.ts` or the pool's `rank` hook
-- `mcp-sessions.md` — the 16-tool MCP surface and its four groups, the 4-tool nested mode, sessions
-  on panes (`send_input` queueing, `capture_session`, `resize_session`, the on-disk session records
+  alerts under `lookahead` simulate `ebr`; the SQLite usage store derived from the ledger
+  (`usage/usage.db`: incremental sync, one origin per day, rebuild and recovery, its readers and
+  why the model's load is not one), the 5-minute background forecast in the switcher-lease holder
+  and the switch history. Read before editing `auth/accounts/allowance/`, `ledger/`,
+  `usage-store/`, `allowance-service.ts` or the pool's `rank` hook
+- `mcp-sessions.md` — the 20-tool MCP surface and its four groups, the 4-tool nested mode, sessions
+  on panes (`send_input` queueing, `capture_session`, `resize_session`, `scroll_session`,
+  `transcript_session` (the transcript as text lines: cursor, byte caps, `final`), `replay_session`
+  and `close_replay` (a finished session's real interface, read only), the on-disk session records
   and who reads them), `run_prompt`'s Claude Code print path, progress keepalive
 - `team-capture.md` — why `team`'s exit 0 proves nothing, and why a slot's answer is every
   assistant message of its turn, from the transcript, starting after the task file was read
@@ -60,8 +79,18 @@ lives in `ROADMAP.md`.
   `outputSize` reads 0 on a RUNNING slot and what to read instead, the run registry by `run_id`,
   and the team record ended exactly once
 - `picker.md` — the OpenTUI model picker: a dialog, not a dashboard; the provider list first
-  with nothing prefetched; why an empty list must say WHY; the no-terminal gate; capture and
-  compiled-binary traps. Read before editing `picker/` or `selectModel`
+  with nothing prefetched; why an empty list must say WHY; the Claude subscription and Claude API
+  rows, with one readiness rule (`pickerProviderReady`) and one billing label (`displayBillingOf`)
+  for every picker; the no-terminal gate; capture and compiled-binary traps. Read before editing
+  `picker/` or `selectModel`
+- `model-lineup.md`: listing entries (`--model devin@`, `'or@*'`) and the model lineup handed to
+  Claude Code as `modelPicker`: why `/model` never reads `GET /v1/models`, the measured `/model`
+  facts (verbatim ids, no validation probe, Enter writes `settings.json` and `s` does not,
+  `--settings` beats a user `modelPicker`), gate M0 on the kept login, R1 to R21 as built, the
+  settings base-URL refusal, and the restore at exit (canonical ledger key, compare-and-set,
+  launcher-or-child liveness, crash sweep). Read before editing `launcher/model-lineup.ts`,
+  `launcher/model-setting-restore.ts`, `parseModelFlags`, `decideModelListings`, or the lineup
+  branch of `proxy-server.ts`
 - `context-window.md`, `theming.md`, `debugging.md`, `testing.md`
 
 Evidence behind them: `ai-docs/reports/`. Evals: `ai-docs/benches/`. User-facing site: `docs/`.
@@ -78,7 +107,8 @@ negative case: if you are about to type one of those words, stop and use the lef
 | Use | Never write | Means |
 |---|---|---|
 | cloud models catalog | "catalog" alone when the kind matters; "Firebase catalog" | the hosted models-index metadata, keyed by canonical model id, read with no credential |
-| dynamic models catalog | roster, account roster, live roster, served set | the models a provider's discovery endpoint returns for ONE credential; never persisted |
+| bundled recommended list | offline catalog, fallback catalog, embedded list, bundled catalog | the release-generated subset of the cloud models catalog shipped inside claudish: the five recommendation tiers and their efforts, with only vendor-own connections. Read only when no catalog file exists and the backend is settled as unreachable; the one exception is the `--advisor` plan, which reads it inside `withBundledListScope` while the backend is still `contacted` |
+| dynamic models catalog | roster, account roster, live roster, served set | the models a provider's discovery endpoint returns for ONE credential, persisted and bound to it: one file per claudish provider under `~/.claudish/dynamic-models-catalog/`, keyed by an HMAC of the credential identity. A list up to 5 min old may deny; an older one, up to 72 h, may only add or confirm |
 | membership | roster, plan roster, included models | the models a subscription plan publishes (`subscriptionPlanIds`); coverage, not access |
 | entitlement | membership, coverage (when you mean access) | what one account may actually call; only its dynamic models catalog or a live request proves it |
 | generation | revision, snapshot, catalog version | one immutable catalog publication (`generationId`); every read of one refresh is pinned to it |
@@ -93,7 +123,7 @@ negative case: if you are about to type one of those words, stop and use the lef
 | type | shape, kind, variant (for a discriminator) | the field that says how to read the rest of an object: `pricing.type` is `flat`, `tiered`, `free` or `unavailable`. The catalog spelled it `shape` until the cutover on generation `g-20260921062451697-f490edba`; claudish reads `type` only, with no alias |
 | route candidate | option, hop (before filtering), chain entry | one `(provider, wire id)` pair gathered for a model, BEFORE the credential and availability filters. A candidate is a proposal; a hop is what survived |
 | tier | class, category, rank, level | a provider's routing class: `subscription`, `dynamic-subscription`, `native`, `gateway`, `fallback`. Ordering is by tier first, and only then by vendor and price — except that the two subscription tiers count as one, so a vendor's own dynamic subscription leads another vendor's catalog subscription (`gk@` before `zengo@` for `grok-4.x`) |
-| namespace claim | pattern match, native claim | a dynamic subscription becoming a candidate because its `nativeModelPatterns` match the name. It exists so the availability filter can ASK the account; it is never evidence that the account is served |
+| vendor claim | namespace claim, pattern match, native claim | a dynamic subscription becoming a candidate for a catalog chat model whose vendor is its own route's vendor. It exists so the availability filter can ASK the account; it is never evidence that the account is served. Namespace claims no longer exist: besides catalog connections, candidates come only from the vendor claim and the account's own list (an account-listed candidate) |
 | recommendation tier | category, bucket, tier (alone, on a recommendation) | the backend's curated list a model is recommended in: `flagship`, `cost_efficient`, `lightweight`, `luxury`, `subscription`. The projected field is `recommendationTier`; a value claudish does not know is skipped. Bare "tier" is the routing class above |
 
 **Providers and routing**
@@ -104,6 +134,8 @@ negative case: if you are about to type one of those words, stop and use the lef
 | vendor | provider (for the model's maker) | the company that makes the model; the catalog's `provider` field |
 | provider shortcut | prefix | `cx` in `cx@gpt-6-astra`. "Prefix" already means three other things in `provider-definitions.ts` |
 | model spec | model string | `provider@model`, explicit on argv |
+| listing entry | provider flag, list flag, empty spec, `provider@` spec | a `--model` value that is a provider shortcut, `@` and no model (`devin@`), or `*` after the `@` (`'or@*'`): it names a claudish provider whose models go into Claude Code's `/model`, and never starts the session |
+| model lineup | roster, model list, picker list (for `/model`) | the claudish rows one launch hands Claude Code as its `modelPicker` setting, built once at launch from its listing entries (`ModelLineup`, `launcher/model-lineup.ts`) and fixed for the session. A launch has one only when it has a listing entry |
 | bare name | unprefixed model | a model with no `provider@`; routing chooses its provider |
 | routing chain | fallback chain | the ordered, credential-filtered candidates for one request |
 | fallback | (the whole chain) | only the last-resort `defaultProvider` hop |
@@ -111,6 +143,8 @@ negative case: if you are about to type one of those words, stop and use the lef
 | dynamic subscription | client subscription | a subscription whose models the account's own discovery decides (Antigravity, SuperGrok, Devin) |
 | account list | roster (for a list of accounts), membership (for accounts) | the accounts registered for one claudish provider in `subscriptionAccounts`; a list of CREDENTIALS, never a list of models |
 | native API | direct API | the vendor's own metered endpoint (the `direct-api` profile) |
+| Claude subscription | Claude login route, Max route, native route (as a product name) | the user's own Claude Code login, served by the native passthrough (`native-anthropic`); specs: a bare Claude name, `claude@<id>`. Never signed with an Anthropic API key |
+| Claude API | direct Claude, Claude key route, Anthropic API (as a product name, for the route) | Anthropic's metered API on the user's Anthropic API key; claudish provider `anthropic` (route binding `anthropic/direct-api`); specs `anthropic@<id>`, `a@<id>`, `api@<id>` |
 | gateway | aggregator (as a tier) | a metered service reselling many vendors: OpenRouter, Together, Fireworks, Poe, Vertex |
 | metered | pay-as-you-go, PAYG | billed per token. PAYG survives only in the names `qwen-payg` and "Alibaba PAYG" |
 | probe pick | probe model, test model | the first model Test All tries on a provider |
@@ -137,35 +171,82 @@ negative case: if you are about to type one of those words, stop and use the lef
 
 ## Invariants — each of these fails SILENTLY
 
-- A new provider needs entries in BOTH `BUILTIN_PROVIDERS` and `PROVIDER_PROFILES`; a missing profile routes to OpenRouter with no error.
+- A builtin provider builds its handler from the REQUIRED `createHandler` field of its `BUILTIN_PROVIDERS` entry (`ProviderDefinition`, `providers/provider-definitions.ts`): a `lazyHandler(…)` builder, or `noHandler(reason, note)` stating why none is built here (`virtual`, `local`, `dedicated-handler`, `renamed-at-runtime`, `unimplemented`). There is no second handler table. Keep the field required and never give it a default: `createHandlerForProvider` (`provider-profiles.ts`) returns null for a provider with no factory, and the request falls through to OpenRouter with no error. `tier` is required the same way on every table that feeds routing (`TieredProviderDefinition`).
 - `apiKeyEnvVar` stays `""` for `devin`, `antigravity`, `grok-subscription` — non-empty means the handler is never built and the model falls through to OpenRouter.
-- Never hardcode a provider's models, a plan's membership, context windows, `maxOutputTokens`, or pricing. Discover live; a default is a rule, never a pinned id.
+- Never hardcode a provider's models, a plan's membership, context windows, `maxOutputTokens`, or pricing. Discover live; a default is a rule, never a pinned id. The one exception is the bundled recommended list: written only by `generate:bundled-list` at the version bump, never edited by hand, read as a catalog only through the default path of `readAllModelsCache`, and never outranking a catalog file of any age. Two readers take its recommendations and efforts directly, each only when that catalog is the bundled list: `bundledRecommendedModelsDoc` (MCP `list_models` and the model-choice check, behind `bundledListActive()`) and `bundledEffortRecommendations` (behind a bundled catalog snapshot).
+- A readiness or freshness reader uses `readDiskCatalog`, never `readAllModelsCache`: the bundled recommended list would make a readiness wait return at once and the catalog would never refresh.
+- Only the refresh writes catalog reachability (`catalog-reachability.ts`). A caller's wait that times out never marks it `unreachable`, or a slow backend routes new users from the bundled recommended list.
+- A cache holding a chain or handler built from the bundled recommended list tags the entry (`bundledTaggedCache`) and rebuilds it once a disk catalog exists. An untagged entry keeps the bundled chain for the life of the process after the backend has come back.
+- A catalog `wire.speed` answer (`supported`, `rejected`, `not_applicable`) always wins. Only `unknown` may be decided by live evidence, and only by the account's OWN dynamic models catalog (step 5s, Codex `service_tiers`) — never by a sibling or owner connection. `CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK` is set in pure proxy mode ONLY; under real Anthropic credentials it would skip the user's own org policy, so the native branches scrub what claudish set (`wire.md` § Speed).
 - Terminal errors are remapped to 400, so any `status ===` under `handlers/` is suspect — recover the real one with `extractUpstreamStatus`.
 - Read `C.*` / `tokens.*` at RENDER time; a module-level `const` snapshots the dark palette before detection runs.
 - A provider absent from `SUBSCRIPTION_PROVIDERS` quotes flat-rate users a per-token price and accrues fictional spend.
 - `openai-codex` bills by the CREDENTIAL that signed, never by its name, so it is in `CREDENTIAL_DECIDED_PROVIDERS` and must never also be in `SUBSCRIPTION_PROVIDERS` — the name check short-circuits the probe. The probe is installed only as a side effect of importing `auth/credentials/authority.ts`; unregistered, `cx@` silently reports metered (safe as money, but it also suppresses the `routing-rules.ts:413` cost warning). The probe and the transport's `poolConfigured()` read the account registry's non-throwing `mayHaveConfiguredAccounts` (unknown configuration → subscription); sign-time availability (`hasConfiguredAccounts`) instead THROWS on a cold unreadable account list. Never probe with `CodexOAuth.hasCredentials()`, `hasOAuthCredentials` or `describeSourceSync`. `recordSignedArm` is written only by `signRequest`, from the accepted `auth.arm`; once a request has signed OAuth its `requireOAuth` latch stays set for every later sign of that request.
 - What makes an arm the SUBSCRIPTION arm is `RequestAuth.arm === "oauth"`, set by the credential half itself — never "the composite returned an artifact". `CompositeCredentialProvider` falls through to the api-key half, which ALWAYS returns an object (`{headers:{}}` even with no key), so a truthiness test on the cached artifact labels every metered request SUB and accrues $0. Absent `arm` ⇒ metered. This shipped once and three reviewers read it as correct.
-- Cross-vendor subscriptions such as Devin and the Alibaba Token Plan send a candidate only when its exact catalog route/profile membership includes it; a model the account itself selects stays discoverable through the provider's dynamic models catalog.
+- A subscription's candidates come from a catalog connection, a vendor claim, or the account's own dynamic models catalog. The account's list adds a candidate only where the catalog publishes no connection of that provider for the model (a catalog connection wins), and published plan membership still excludes it (`excluded-by-membership`). So Devin re-serving `kimi-k3` gets a candidate, and the Alibaba Token Plan never gets one for a model outside its membership.
 - `gk@` is the Grok SUBSCRIPTION; `grok@`/`xai@` is the metered `x-ai`. `moonshot-cn@` is a different service from `moonshot@`.
 - A bare Claude name (`claude-opus-5`, `opus`, `internal`) must never reach `route()`: `native-anthropic` has no credential store, so the credential filter drops it and the chain degrades to OpenRouter. Check `nativeRouteFor()` (`providers/native-route.ts`) FIRST, as the proxy does — `preflight` and the TUI probe once didn't and told agents to drop their own subscription's models. Native routes also cannot be probed from outside a session (the handler forwards the inbound Claude Code header); report them as a third outcome, never as success or failure.
 - A new `ClaudishProfileConfig` field MUST be added to `loadConfig`'s allowlist in `profile-config.ts`; otherwise it survives on disk until the first global save and is then dropped. Bit `onepasswordEnvironments`, then `keychain`.
+- A new `AccountIdentity` field (`auth/accounts/types.ts`) MUST also be added to `AccountIdentitySchema` (`config-schema.ts`). `z.object` drops a key it does not list: the field is written to the account list, then missing from every row the registry reads back. `orgName`, `planName`, `rateLimitTier` and even `organizationUuid` were lost this way, and `usage claude` showed no organization and no plan. `identity-schema.test.ts` is typed against `Required<AccountIdentity>`, so a new field breaks compilation until it is listed there.
+- The usage store's `MIGRATIONS` (`usage-store/usage-store.ts`) are append-only: a change is a new entry, never an edit of a shipped one. An edited entry leaves every existing `usage.db` at the old schema with the same version, a query on the changed table throws, and every reader falls back to the ledger (the switch history says it cannot read the store) with nothing logged as a failure. A new ledger row kind the store should hold also needs its case in `addRow`; without it the row is consumed and dropped.
 - A new `StatsEvent` field MUST also be pushed in `eventToLogRecord` — `stats-otlp.ts` is a HAND-WRITTEN attribute allowlist, so a field wired only into the interface and `stats.ts` is typed, buffered to `~/.claudish/stats-buffer.json`, and never sent. Nothing errors; the number is just missing from every dashboard, a quarter later. `stats-otlp.test.ts`'s table is `satisfies Record<OptionalStatsKey, …>`, so adding the field breaks compilation until it is listed there too — keep that.
 - A connection failure can arrive wearing an AUTH status code, at FIVE sites in `composed-handler.ts` (`refreshAuth`, `forceRefreshAuth`, the parameter-recovery re-fetch, `getHeaders`, the primary fetch). 401 is retryable to `FallbackHandler`, so answering it for a network fault walks a subscription user onto metered billing mid-outage; an unclassified THROW is the same bug one layer out (`{status: 0}` + an unconditional advance, with no cost warning). Classify first or rethrow unchanged — never invent a status. `getHeaders()` is the non-obvious one: for `gk@` it is the request's first network touch, and refresh-conditional, so it is rare rather than safe. A TRANSPORT's own `refreshAuth` catch that returns normally is the same bug one layer earlier: `openai-codex.ts` swallowed an unreachable token host and fell through to the metered api-key path.
 - Anything that renders a TUI to **stderr** must `setStderrQuiet(true)` for as long as it owns the screen, and release it in a `finally`. `logStderr` writes there too, so the two interleave inside one frame: the TUI repaints its own cells over part of the line and the surviving fragments read as a layout bug. `--probe` hit this — the tell was a stray `[c`, the head of `[claudish] `, left in a failed row. The message is not lost; `logStderr` always writes the debug log as well.
 - An `--advisor` panel or collector handler comes ONLY from the advisor handler set (`createHandlerSet({requestRole: "advisor"})`, built at startup in `advisor-startup.ts`), and `requestRole` must stay in `sharedOpts`' `Pick` (`provider-profiles.ts`). A panel handler taken from the session set, or a profile-built one that lost `requestRole`, writes the status-line token file, so the main status line silently shows the panel model and its counts; `CLAUDISH_TOKEN_FILE` outranks the port, so no port change isolates it.
-- Claude Code's inbound bearer may sign a Claude advisor call only on a launch where `childAuthControl` (`claude-runner.ts`) says claudish controls the child's auth, and it reaches exactly one function, `runClaudeAdvisorCall`, which posts to the fixed `ANTHROPIC_MESSAGES_URL` and takes no URL. The request cannot prove provenance (the `oauth-2025-04-20` beta is client-declared, S0), so do NOT gate the login on a header. A bearer logged, put into an internal request (the panel gateway's request carries no auth header), sent to a configurable URL, or used on an uncontrolled launch is a credential leak or a user's own token billed as a subscription, and nothing reports it. A bearer that cannot sign is never moved to a metered key silently: the call warns.
+- Claude Code's inbound bearer may sign a Claude advisor call only on a launch where `childAuthControl` (`claude-runner.ts`) says claudish controls the child's auth, and it reaches exactly two functions, each posting to a fixed Anthropic URL and taking no URL: `runClaudeAdvisorCall` (`ANTHROPIC_MESSAGES_URL`), and `fetchClaudeProfile` (`CLAUDE_OAUTH_PROFILE_URL`), reached only through `bindInboundBearer` on a launch with a native pool scope (`nativePoolScopeFor`) and at least one `native-anthropic` account row. The request cannot prove provenance (the `oauth-2025-04-20` beta is client-declared, S0), so do NOT gate the login on a header. A bearer logged, put into an internal request (the panel gateway's request carries no auth header), sent to a configurable URL, or used on an uncontrolled launch is a credential leak or a user's own token billed as a subscription, and nothing reports it. A bearer that cannot sign is never moved to a metered key silently: the call warns. The inbound bearer is not the only Claude Code token that reaches `fetchClaudeProfile`: the access token read from Claude Code's login item does too, from `accountOfItem` (`auth/claude-code-credentials.ts`) and `ClaudeAccountImport.readLogin`, only under an item grant (`add|login|switch|usage claude`). One more token reaches `fetchClaudeProfile`: the usage read (`repairIdentity` in `accounts-cli/backends/claude-usage-read.ts`, wired in `pool-claude.ts`) reads the profile of a row missing its plan name or organization name with the SAME token that reads that row's usage (the row's own stored login, or the item token for the row the item's login is), one request, no retry, inside the usage deadline. Whatever a profile read returns is saved onto a row only when it is that row's login (`fillClaudeIdentity`, `saveProfileIdentity`). That item token also reaches `fetchClaudeUsage` (`auth/claude-oauth.ts`, a `GET` to the fixed `CLAUDE_OAUTH_USAGE_URL`, no URL parameter, no refresh, no retry), only from `readClaudeUsages` (`accounts-cli/backends/claude-usage-read.ts`) under a read grant made in `pool-claude.ts` for `usage claude` and the account selector, and only for the row that item's login is (account and organization, `findClaudeRow`); a row claudish holds reads with its own stored login (`pool.ownAccessToken`), and any other row's usage is unavailable.
 - Every credential a request signed with is registered on that request's signing lease (`fetchHeaders`, `redactionSecrets?()`, the advisor's inbound bearer) and redacted by value in `log`, `logStderr`, `redactSecrets`, telemetry and `redactForClient`. A new sink that writes upstream text without going through `log`/`logStderr`/`redactSecrets`, or a body sent to Claude Code built from upstream text without `redactForClient`, reopens credential echo (a provider quoting the key it rejected), and nothing errors. A lease is released when the protected work ends (body done, cancelled or errored), never on a timer: a TTL expires under a stream that is still logging. See `adapters.md`.
-- A `route binding` names one endpoint AND one credential silo. A provider that owns neither does not belong in `CATALOG_ROUTE_BINDINGS`, even when its name matches the `routeId`: since `routingProvidersForRoute` returns every provider bound to a route, a placeholder listed there becomes a route candidate and `--probe` prints a hop no key can ever satisfy. A name that only READS catalog data through a route (a vendor slug such as `anthropic` for the savings-panel price, `moonshotai` for the Kimi picker list) goes in `LOOKUP_ONLY_ROUTE_BINDINGS`, which the lookups consult and routing never does; a test pins that table's members. Do NOT fix that by filtering `reason: "virtual"` out of the gatherer — `native-anthropic` is virtual and genuinely routable through the native passthrough, so that filter takes `claude-*` away from anyone holding an `ANTHROPIC_API_KEY`.
+- A `route binding` names one endpoint AND one credential silo. A provider that owns neither does not belong in `CATALOG_ROUTE_BINDINGS`, even when its name matches the `routeId`: since `routingProvidersForRoute` returns every provider bound to a route, a placeholder listed there becomes a route candidate and `--probe` prints a hop no key can ever satisfy. A name that only READS catalog data through a route (a vendor slug such as `moonshotai` for the Kimi picker list) goes in `LOOKUP_ONLY_ROUTE_BINDINGS`, which the lookups consult and routing never does; a test pins that table's members. Do NOT fix that by filtering `reason: "virtual"` out of the gatherer — `native-anthropic` is virtual and genuinely routable through the native passthrough, so that filter takes `claude-*` away from anyone holding an `ANTHROPIC_API_KEY`.
 - `CLAUDISH_PANE_CHILD` must never be scrubbed from Claude Code's env: `scrubChildEnv` deletes only `PANE_LAUNCH_VARS` (`CLAUDISH_PANE_ENV`, `CLAUDISH_PANE_CWD`). The flag is how a claudish or claudish MCP server started inside a session knows it is one level deep; scrubbing it silently re-enables `create_session` inside `create_session`, with no error. See `pane-session.md` § One level of nesting.
 - A file-backed OAuth credential held in memory goes through `CredentialFileState` (`auth/credential-file.ts`); a refresh writes back only through `saveRefreshed`; an unreadable file never signs a process out. A constructor that reads the file, or a refresh that writes it directly, brings back D1 (an old process keeps a revoked token after a new login) or walks a subscription user onto a metered hop on one torn read. See `credential-files.md`.
+- Only a pane's read-only `magmux-<id>.view` path is ever published to a client (a `ViewItem`, a local-transport reply or event, the feed file), and only after the two-socket check in `pane/view-socket.ts` (control `capabilities.viewSocket` equals `viewSockPathOf`, and a dial answers `readOnly: true`). The control socket `magmux-<id>.sock` is never published: magmux's unix socket has no read-only mode, so any client holding that path can `send`, `input`, `resize` and `close_pane` the session, and nothing refuses it. Never pass `--view-op`. See `view-transport.md`.
+- `HERDR_*` (every key, a prefix) and the five `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET`, `HC_SCOPE`, `HC_SESSION`, `HC_SOCKET` must never reach a pane child or `run_prompt`'s print child: `isStrippedFromChildEnv` (`pane/pane-launch.ts`) withholds them through `MULTIPLEXER_IDENTITY_PREFIXES` / `MULTIPLEXER_IDENTITY_VARS`. Inherited, Claude Code inside runs the user's herdr hook against them and reports its own session into the CALLER's herdr pane, newer than the caller's own report; nothing errors. `CLAUDISH_PANE_CHILD` stays out of both sets. See `view-transport.md` § FR9.
+- Claude Code's login item is reached only through a grant from `grantClaudeCodeItemAccess` (`auth/claude-code-credentials.ts`), called only from `accounts-cli/backends/pool-claude.ts`. A write is one `add-generic-password -U` over the item the grant names: on stdin up to `ITEM_LINE_LIMIT`, above it the same command in argv (`-X <hex>`), as Claude Code does. Never another operation, never a new item; the writer is never killed and its argv is never logged. A `security` call made without a grant, or a test or scratch script without a throwing `setKeychainTestDeps` installed first, can write the user's real login. See `keychain.md` § Claude Code's login item.
+- Claude Code's config file (`claudeCodeGlobalConfigPath`: a non-empty legacy `.config.json`, else `.claude.json` in `CLAUDE_CONFIG_DIR` or the home directory) has exactly two ACCOUNT writers, both in `auth/claude-code-config-file.ts`, and each touches one top-level key. Workspace trust (`ensureWorkDirTrust`, `mcp-session/work-dir-trust.ts`) is a third writer of the same file under the same `<file>.lock` contract: it adds `projects[<dir>].hasTrustDialogAccepted` and rewrites the whole JSON, so it reformats the file. `writeClaudeCodeOauthAccount` replaces the `oauthAccount` value: at a switch once the item reads back as T's (and puts H's kept block back when that switch rolls back), in the already-active repair, or in recovery of a completed switch; it takes `<file>.lock` after Claude Code's credential locks and never refreshes a token. `addClaudeCodeApprovedAccountMoves` only ADDS `"<key>": true` entries to `approvedAccountMoves` (never removes or changes one), run by `syncApprovedAccountMoves` before a switch while automatic switching is on (the pairs decided under the config lock from the account list read there, and decided again before the rename, a change withdrawing the write; a failed read skips; the 5 s deadline is checked by the clock after the first read, at the lock and before the rename); Claude Code's binary is never read, so a Claude Code that does not read that key ignores it; it takes only `<file>.lock`, refuses a missing file, and re-parses its splice before writing; any failure is a debug line and Claude Code's own dialog stays. claudish never reads Claude Code's code (no JavaScript taken from its binary, no string search of it, no hash allow-list): the lock folders, their order and stale ages, and the item's and the config file's keys are data facts in `claude-code-facts.ts`, proven by the nightly black-box probe (`scripts/claude-facts-latest.ts`) watching the real binary, and claudish still takes Claude Code's three credential locks for every item write, because it writes the item on Claude Code's behalf. Both write under `<file>.lock`, keep every other byte, read the file once under the lock and use those bytes for the parse, the copy aside and a compare just before the rename that aborts on any difference (Claude Code's unlocked fallback writer), refuse a file that exists but cannot be read, remove a stale lock and release their own only while it is the folder they judged or made (device, inode, mtime), and copy a file that does not parse aside, never overwriting it unread. Tests of either use a scratch HOME and CLAUDE_CONFIG_DIR (or an explicit scratch path): a test without them, or a reader handed no env (`confirmClaudeCodeAccount`, the account-moves sync in `pool-claude.ts`), reads or writes the user's real `~/.claude.json`, and nothing errors. See `accounts.md` § Claude Code's config file.
+- claudish signs from its store or refreshes a Claude account only when `claudeOwnership` says `claudish`; `unknown` (unreadable state, an open handoff, no owner) is treated as held, and ownership changes only through `commitOwnership`. Refreshing the account in Claude Code's item rotates its refresh token under Claude Code and logs the user out, with no error on either side. See `accounts.md` § The owner rule.
+- The switching order (the soonest weekly refill first, refills within `REFILL_TIE_MS` a tie broken by the priority order) is decided only in `switchOrderCompare` (`auth/accounts/policy.ts`). The proxy's selection, the follow's `nextFollowTarget`, the follow child's and the proxy trigger's return check (`ranksBefore`), the MCP switch rule and the forecast's `sticky` fill all call it, so the auto-switch screen's "next" strip is what the follow will do. A second comparison anywhere else (a priority index, a sort by reset) shows one order on the screen and switches by another, and nothing errors. See `allowance.md` § The one switching rule.
 
 ## Commands
 
 - `bun run build` — CLI and macOS bridge bundles. `bun run dev` — development mode.
-- `bun run test` — full suite. `bun run test:safe` — same, guarded against touching the real config.
+- `bun run test` — the essential tier of `packages/cli`, then macos-bridge and
+  `scripts/*.test.ts`. `bun run --cwd packages/cli test --tier full` runs every file of the
+  package; `bun run --cwd packages/cli test src/x.test.ts` runs just that file. `bun run test:safe` — same,
+  guarded against touching the real config. A run waits for a free machine-wide test slot
+  (`CLAUDISH_TEST_SLOTS`, default 2; `testing.md` § Test slots), as do `ci-tests.ts --run` and
+  `test:macos`.
+- `bun run test:macos` — the macOS gate (`scripts/test-macos.ts`), on the ESSENTIAL tier: idle,
+  pane and rest through `ci-tests.ts --tier essential` (sliced: idle 3, pane 6, rest 8),
+  macos-bridge, `scripts/*.test.ts`, the Claude Code boot canary (`scripts/boot-canary.ts` on
+  the Claude Code `.github/claude-code.version` pins, fetched with `npm pack`; the only
+  Claude Code boot check) and `antigravity-fetch.test.ts`, each under the Bun its
+  test.yml job pins, fetched with `bunx`, after `build:cli`. `--full` runs everything: the full
+  tier of idle, pane and rest, plus the blind hook tests and hooks-loading's `src/hooks/s1-probe/`
+  under release.yml's Bun `latest`. The pane suites run against `.github/magmux.env`'s magmux, downloaded with `gh`
+  (signed in), checked against the pinned sum and version, first on PATH; the Mac's own magmux is
+  never used. Needs network. `--dry-run` prints what it would fetch and run, and fetches nothing.
+- `bun run review:routing` — the routing rulebook review (`scripts/routing-review.ts`): a
+  `git archive` export of `--ref` (default `HEAD`; uncommitted edits are never reviewed), agent
+  files removed, read by `claude -p --safe-mode` on your own Claude Code login. Exit 0 PASS, 1
+  FAIL or unreadable, 2 usage; prints the `result.json` path. `--dry-run` prints the argv and
+  starts nothing. A paid model call: run it on the release commit, or on a routing branch.
+- Tiers: `packages/cli/scripts/test-tiers.json` lists at most 3 essential files per slow category
+  (`pane/`, `mcp-session/`, `mcp-blackbox/`, `team*`, `recovery-contract/`, `hooks/`); every
+  other file of those is weekly, and any other file measured at `heavySeconds` (2 s) or more is
+  weekly unless `pinned` lists it (the silent-invariant guards). Pull requests run the essential
+  tier of `idle` and `rest` on Linux (`macOnly` files are skipped there); `pane` runs on a PR
+  nowhere. The weekly tier (every file the essential tier leaves out) runs on the owner's second
+  Mac, m1 (`ssh m1`), in 7 nightly parts, one a night at 03:00, never on the Mac you work on: `scripts/weekly-macos-tests.ts` (`test:macos --part
+  <k>/7`) under launchd, installed on m1 with `bun scripts/install-weekly-macos-tests.ts`
+  (`--uninstall`). Each part writes m1's `~/Library/Logs/claudish-weekly-tests/part<k>.json`; a red
+  part also writes `RED-<date>-part<k>.json` (date, part, commit, failing tests, log) for triage
+  and a notification. `weekly-tests.yml` runs the `idle` and `rest` groups of the github tier on
+  Linux on Sunday 11:00 UTC, without their `macOnly` files. The github tier is the essential
+  files plus every weekly file measured under `githubMaxSeconds` or not measured yet; weekly
+  files measured at `githubMaxSeconds` or more run only on this Mac. The tier does not cap a
+  job's wall time: the target is every GitHub job under 50 s. Promoting a test: `testing.md`.
 - `bun run typecheck`, `bun run lint`, `bun run format`
 - `claudish --probe <model>` shows the adapter composition; `--debug` writes a log to `logs/`.
-- Model syntax is `provider@model[:concurrency]` (`google@gemini-2.0-flash`, `ollama@llama3.2:3`); a bare name auto-routes by pattern. Prefix meanings: `routing.md`.
+- Model syntax is `provider@model[:concurrency]` (`google@gemini-2.0-flash`, `ollama@llama3.2:3`); a bare name routes by a matching user routing rule, else by the chain gathered from the cloud models catalog and the accounts' dynamic models catalogs. Prefix meanings: `routing.md`.
 
 ## Commit messages
 
@@ -214,11 +295,35 @@ measurement). The thesaurus applies. No narrative or rhetorical framing.
 generates `CHANGELOG.md` with `git cliff`, and publishes over OIDC. It runs NO test suite, so
 the tag is the gate: everything must be green before it leaves the machine.
 
+**The release gate has three parts, all green before the tag:** `bun run test:macos` (the
+essential tier) on the release commit; `ssh m1 '~/.bun/bin/bun
+~/Library/Caches/claudish-weekly-tests/repo/scripts/weekly-macos-tests.ts --check'`: every
+one of the 7 nightly parts green within the last 7 days; and `bun run review:routing` on the
+release commit, a PASS verdict. No GitHub workflow installs, downloads or runs Claude Code
+(`scripts/no-claude-code-in-ci.test.ts`); it runs only on this Mac. No GitHub workflow runs the macOS
+suites (`scripts/test-tier-workflows.test.ts` fails on a macOS runner). A part
+missing, red or older than 7 days is run by hand on m1 (the same script with `--part
+<k>`), one part at a time and never beside another heavy run: two concurrent runs on this Mac
+fail pane tests on 5 s timeouts. A red run stops the tag even when the cause is machine load:
+rerun once the Mac is quiet.
+
+**Commit the version bump LAST**: once the PR's CI is green, re-check `git ls-remote --tags
+origin`, commit the bump and push it, wait for THAT commit's PR CI to finish green, then merge
+and tag the merge commit. A bump made early goes stale when main releases during review; the PR
+then conflicts, and GitHub starts no pull_request workflow for a conflicting PR, with no error
+shown.
+
 Bump TWO files by hand — `package.json` and `packages/cli/package.json` (what npm publishes;
 a stale value fails the publish) — then run
 `bun run --cwd packages/cli scripts/generate-version.ts`. `packages/cli/src/version.ts` is
 GENERATED from `packages/cli/package.json` and says so in its header; editing it by hand is
 silently overwritten by the next `build`.
+
+After `generate-version.ts`, run `bun run --cwd packages/cli generate:bundled-list` and commit
+`packages/cli/src/providers/bundled-recommended-list.json` in the bump PR. It reads the production
+backend, so it is a bump step: neither `build` nor `release.yml` makes that call. Any failure exits
+1 and writes nothing; stop the bump and read the error. Only the generator writes that file, never
+a hand edit.
 
 **Never `git push --tags`.** Local `v7.8.2` diverges from origin's, so `--tags` exits
 non-zero on every release — after the new tag has already landed. It reports failure over
@@ -256,6 +361,8 @@ exactly one Linear ticket that links it.
   comment naming the commit or PR and the verification. Stopped or obsolete work goes to
   **Canceled** with the reason, never left In Progress. A ticket that tracks a GitHub issue closes
   together with that issue.
+
+Session procedure (merge rule, release gates, shared environments, the user's standing rules): `.claude/orchestrator/workbook.md`.
 
 ## Session artifacts
 

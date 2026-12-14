@@ -30,10 +30,36 @@ export const GOLDEN_ALLOWANCE_CAPABILITIES = [
   "capture_spans",
   "resize",
   "allowance",
+  "scroll",
+  "transcript",
 ];
 
 /** Monday 2026-10-26 09:00 UTC. The gap runs Thu 14:00 → Sat 09:00 (43 h). */
 export const GOLDEN_ALLOWANCE_AT = "2026-10-26T09:00:00.000Z";
+
+/** `usage.start` at GOLDEN_ALLOWANCE_AT: its hour − 335 h. */
+const GOLDEN_USAGE_START = "2026-10-12T10:00:00.000Z";
+
+/**
+ * One account's 336 `usage.cu` cells from GOLDEN_USAGE_START: `cu` in the UTC
+ * hours [fromHour, toHour) of the days [fromDay, toDay], 0 elsewhere. Built,
+ * not listed, so the golden stays readable; its JSON text is fixed all the same.
+ */
+function goldenUsageCells(
+  fromDay: string,
+  toDay: string,
+  fromHour: number,
+  toHour: number,
+  cu: number
+): number[] {
+  const start = Date.parse(GOLDEN_USAGE_START);
+  return Array.from({ length: 336 }, (_, i) => {
+    const at = new Date(start + i * 3_600_000);
+    const day = at.toISOString().slice(0, 10);
+    const hour = at.getUTCHours();
+    return day >= fromDay && day <= toDay && hour >= fromHour && hour < toHour ? cu : 0;
+  });
+}
 
 export const GOLDEN_ALLOWANCE_WARN_ANSWER = {
   contract_version: 1,
@@ -46,7 +72,7 @@ export const GOLDEN_ALLOWANCE_WARN_ANSWER = {
     strategy: "lookahead",
     alertModel: "ebr",
     evidence: "full",
-    unit: "cu",
+    unit: "tok",
     assumption: null,
     horizonHours: 168,
     accounts: [
@@ -66,8 +92,11 @@ export const GOLDEN_ALLOWANCE_WARN_ANSWER = {
             semantics: "fixed-start",
           },
         ],
-        lambda: 0,
+        lambda: null,
         calibration: { beta: "calibrated", kappa: null },
+        active: true,
+        order: 0,
+        lostAtReset: { at: "2026-10-31T09:00:00.000Z", p10: 0, p50: 0, p90: 0.02 },
       },
       {
         label: "home",
@@ -93,12 +122,16 @@ export const GOLDEN_ALLOWANCE_WARN_ANSWER = {
             semantics: "sliding",
           },
         ],
-        lambda: 1,
+        lambda: null,
         calibration: { beta: "coarse", kappa: "calibrated" },
+        active: false,
+        order: 1,
+        lostAtReset: { at: "2026-11-01T06:00:00.000Z", p10: 0, p50: 0.01, p90: 0.06 },
       },
     ],
     combined: { remainingNow: 58_000_000, capacity: 100_000_000 },
-    burn: { long: 410_000, short: 520_000, sustainable: 246_000, unit: "cu/h" },
+    // Under the cut-60 alert the safe pace is the remedy's: 0.60 × 410_000 (cutToPercent / 100 × long).
+    burn: { long: 410_000, short: 520_000, sustainable: 246_000, unit: "tok/h" },
     alerts: [
       {
         level: "warn",
@@ -143,6 +176,26 @@ export const GOLDEN_ALLOWANCE_WARN_ANSWER = {
         { at: "2026-10-26T08:00:00.000Z", remaining: 0.59, provenance: "observed" },
         { at: "2026-10-26T09:00:00.000Z", remaining: 0.58, provenance: "observed" },
       ],
+      historyByAccount: [
+        {
+          accountId: "aaaaaaaaaaaa",
+          history: [
+            { at: "2026-10-26T06:00:00.000Z", remaining: 0.29, provenance: "observed" },
+            { at: "2026-10-26T07:00:00.000Z", remaining: 0.28, provenance: "observed" },
+            { at: "2026-10-26T08:00:00.000Z", remaining: 0.27, provenance: "observed" },
+            { at: "2026-10-26T09:00:00.000Z", remaining: 0.26, provenance: "observed" },
+          ],
+        },
+        {
+          accountId: "bbbbbbbbbbbb",
+          history: [
+            { at: "2026-10-26T06:00:00.000Z", remaining: 0.32, provenance: "observed" },
+            { at: "2026-10-26T07:00:00.000Z", remaining: 0.32, provenance: "observed" },
+            { at: "2026-10-26T08:00:00.000Z", remaining: 0.32, provenance: "observed" },
+            { at: "2026-10-26T09:00:00.000Z", remaining: 0.32, provenance: "observed" },
+          ],
+        },
+      ],
       forecast: [
         { at: "2026-10-27T09:00:00.000Z", p10: 0.38, p50: 0.45, p90: 0.5, pBlocked: 0 },
         { at: "2026-10-28T09:00:00.000Z", p10: 0.16, p50: 0.27, p90: 0.36, pBlocked: 0.02 },
@@ -162,11 +215,58 @@ export const GOLDEN_ALLOWANCE_WARN_ANSWER = {
           probability: 0.86,
         },
       ],
+      switches: [
+        {
+          accountId: "bbbbbbbbbbbb",
+          soonest: "2026-10-28T09:00:00.000Z",
+          usual: "2026-10-28T20:00:00.000Z",
+          latest: "2026-10-29T06:00:00.000Z",
+          probability: 0.97,
+          likelihood: {
+            start: "2026-10-28T08:00:00.000Z",
+            stepHours: 1,
+            p: [
+              0.04, 0.08, 0.15, 0.25, 0.37, 0.51, 0.65, 0.78, 0.89, 0.96, 1, 0.99, 0.95, 0.87, 0.77,
+              0.65, 0.52, 0.4, 0.29, 0.2, 0.13, 0.08, 0.05, 0.02,
+            ],
+          },
+        },
+        {
+          accountId: "aaaaaaaaaaaa",
+          soonest: "2026-10-31T09:00:00.000Z",
+          usual: "2026-10-31T09:00:00.000Z",
+          latest: "2026-10-31T09:00:00.000Z",
+          probability: 0.86,
+          likelihood: { start: "2026-10-31T09:00:00.000Z", stepHours: 1, p: [1] },
+        },
+      ],
+      slower: {
+        factor: 0.667,
+        switches: [
+          {
+            accountId: "bbbbbbbbbbbb",
+            soonest: "2026-10-28T19:00:00.000Z",
+            usual: "2026-10-29T08:00:00.000Z",
+            latest: "2026-10-29T21:00:00.000Z",
+            probability: 0.91,
+            likelihood: {
+              start: "2026-10-28T17:00:00.000Z",
+              stepHours: 1,
+              p: [
+                0.06, 0.14, 0.27, 0.43, 0.61, 0.78, 0.91, 0.99, 1, 0.94, 0.82, 0.66, 0.49, 0.33,
+                0.2, 0.1, 0.04,
+              ],
+            },
+          },
+        ],
+        blocked: [],
+      },
       spark48: "▇▇▇▆▆▆▅▅▅▄▄▄▃▃▃▂▂▂▁▁▁   ▒▒▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▒▒┊▁▁▁",
     },
     sessions: [
       {
         session: "1a2b3c4d",
+        parent: "5e6f7a8b",
         account: "work",
         window: "7d",
         share: 0.38,
@@ -180,6 +280,7 @@ export const GOLDEN_ALLOWANCE_WARN_ANSWER = {
       },
       {
         session: "9f8e7d6c",
+        parent: null,
         account: "work",
         window: "7d",
         share: 0.21,
@@ -193,6 +294,7 @@ export const GOLDEN_ALLOWANCE_WARN_ANSWER = {
       },
       {
         session: "unattributed",
+        parent: null,
         account: "all",
         window: "7d",
         share: 0.12,
@@ -205,6 +307,25 @@ export const GOLDEN_ALLOWANCE_WARN_ANSWER = {
         lastAt: "2026-10-26T09:00:00.000Z",
       },
     ],
+    // `home` served the first week, `work` the second, 410_000 cu/h (burn.long) in working hours.
+    usage: {
+      start: GOLDEN_USAGE_START,
+      stepHours: 1,
+      hours: 336,
+      unit: "tok",
+      coveredFrom: GOLDEN_USAGE_START,
+      accounts: [
+        {
+          accountId: "aaaaaaaaaaaa",
+          cu: goldenUsageCells("2026-10-19", "2026-10-26", 1, 18, 410_000),
+        },
+        {
+          accountId: "bbbbbbbbbbbb",
+          cu: goldenUsageCells("2026-10-12", "2026-10-18", 1, 18, 380_000),
+        },
+      ],
+      censored: [],
+    },
   },
 } satisfies AllowanceStatusAnswer;
 
@@ -228,8 +349,26 @@ export const GOLDEN_ALLOWANCE_NO_EVIDENCE_ANSWER = {
     alerts: [],
     blockedNow: false,
     status: "insufficient-evidence",
-    trajectory: { history: [], forecast: [], resets: [], blocked: [], spark48: "" },
+    trajectory: {
+      history: [],
+      historyByAccount: [],
+      forecast: [],
+      resets: [],
+      blocked: [],
+      switches: [],
+      slower: { factor: 0.667, switches: [], blocked: [] },
+      spark48: "",
+    },
     sessions: [],
+    usage: {
+      start: GOLDEN_USAGE_START,
+      stepHours: 1,
+      hours: 336,
+      unit: "tok",
+      coveredFrom: null,
+      accounts: [],
+      censored: [],
+    },
   },
 } satisfies AllowanceStatusAnswer;
 

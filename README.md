@@ -305,7 +305,7 @@ claudish [OPTIONS] <claude-args...>
 | `--model-haiku <model>` | | Model for Haiku role (fast tasks) | |
 | `--model-subagent <model>` | | Model for sub-agents (Task tool) | |
 | `--classifier-provider <name>` | | Route the auto-mode permission classifier to native Anthropic (`anthropic`) | Off |
-| `--classifier-model <model>` | | Native Claude model for the classifier passthrough (also enables it) | Derived Sonnet tier |
+| `--classifier-model <model>` | | Native Claude model for the classifier passthrough (also enables it). With no catalog and no model named, the classifier request is answered with a 400 | the newest Sonnet in the cloud models catalog |
 | `--no-classifier-passthrough` | | Force classifier passthrough off, overriding env vars that would enable it | |
 | `--profile <name>` | `-p` | Named profile for model mapping | Default profile |
 | `--config <file>` | | Use this file as the run's ONLY config (replaces global + project) | |
@@ -334,7 +334,7 @@ claudish [OPTIONS] <claude-args...>
 | `--mcp` | | Run as MCP server | |
 | `login [provider]` | | Log in to a subscription provider via OAuth (no argument = interactive picker) | |
 | `logout [provider]` | | Clear a provider's OAuth credentials | |
-| `--kimi-logout` | | Deprecated alias for `claudish logout kimi` | |
+| `--kimi-logout` | | Deprecated alias for `claudish remove kimi` | |
 | `--help-ai` | | Show AI agent usage guide | |
 | `--version` | | Show version | |
 | `--help` | `-h` | Show help message | |
@@ -429,8 +429,8 @@ Every one of these also accepts `CUSTOM_<NAME>_KEY` as an alias, and any of them
 | `CLAUDISH_QWEN_NO_THINK` | Disable thinking for Qwen models (`1`) | |
 | `CLAUDISH_NO_PREDEFINED_ENDPOINTS` | Turn the bundled endpoint catalog off entirely (`1`) | Catalog on |
 | `CLAUDISH_CLASSIFIER_PROVIDER` | Route auto-mode permission classifier to native Anthropic (`anthropic`) — see [Classifier Passthrough](docs/models/model-mapping.md#auto-mode-classifier-passthrough) | Off |
-| `CLAUDISH_CLASSIFIER_MODEL` | Native Claude model for the classifier passthrough (also enables it) | Derived Sonnet tier |
-| `CLAUDISH_CLASSIFIER_DEBUG` | Dump every request's model/params/**unredacted system prompt**/headers to `logs/classifier-capture.jsonl` (`1`) — the system prompt includes your `CLAUDE.md` and project rules; see [Classifier Passthrough](docs/models/model-mapping.md#auto-mode-classifier-passthrough) | Off |
+| `CLAUDISH_CLASSIFIER_MODEL` | Native Claude model for the classifier passthrough (also enables it). With no catalog and no model named, the classifier request is answered with a 400 | the newest Sonnet in the cloud models catalog |
+| `CLAUDISH_CLASSIFIER_DEBUG` | Dump raw requests to `logs/classifier-capture.jsonl` for classifier-detection debugging (`1`) | Off |
 
 #### Claude Code Compatibility
 

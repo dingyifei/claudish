@@ -67,7 +67,7 @@ export interface DaemonConfig {
   /** Pinned candidate chain from a `--model a+b+c` spec, so the daemon builds the
    *  same FallbackHandler the in-process proxy would. */
   modelChain?: string[];
-  classifier?: { enabled: boolean; model: string };
+  classifier?: { enabled: boolean; model?: string };
   /** `--effort-override`: pinned effort level, forwarded verbatim (v7.67.0). */
   effortOverride?: string;
   /** `--model-params`: extra payload params; plain JSON, survives argv. */

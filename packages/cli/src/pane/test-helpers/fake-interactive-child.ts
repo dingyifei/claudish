@@ -41,8 +41,11 @@
  * before the REPL is first drawn (scripted mode).
  *
  * Gaps come from `FAKE_GAP_MS_<NAME>` so scenarios keep their ORDER at a fraction of real
- * time. `CONTRACT_FAKE_MAX_MS` (default 20 s) is a safety exit so a broken test never
- * leaves a REPL behind. `CONTRACT_FAKE_SIGTERM_MARKER` is written on SIGTERM or SIGHUP.
+ * time. `FAKE_PROMPT_HOOK_GATE_FILE` replaces `slow_prompt_hook`'s hook gap: the user record
+ * is written once that file exists, so a test fixes the order itself. `CONTRACT_FAKE_MAX_MS`
+ * (default 20 s) is a safety exit so a broken test never leaves a REPL behind.
+ * `CONTRACT_FAKE_SIGTERM_MARKER` gets a `READY <scenario>` line once the SIGTERM and SIGHUP
+ * handlers are installed, and the signal's name on each of them.
  */
 
 import { spawn, spawnSync } from "node:child_process";
@@ -57,6 +60,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
+import { claudeCodeConfigDir } from "../../auth/claude-code-facts.js";
+import { writeFileAtomic } from "../../fs-atomic.js";
+import { inBandErrorCodeKey, parseInBandApiError } from "../../in-band-api-error.js";
 import { projectDirNameFor } from "../../mcp-session/home-dir.js";
 import { wrapPrompt } from "./repl-wrap.js";
 
@@ -277,7 +283,9 @@ const BG_BASH_REWAKE = {
 
 /* ───────────────────────────── transcript writer ───────────────────────────── */
 
-const configDir = env.CLAUDE_CONFIG_DIR || join(env.HOME ?? "/tmp", ".claude");
+// Claude Code's own rule: any CLAUDE_CONFIG_DIR value, empty included, resolved
+// against the working directory; else `.claude` under HOME.
+const configDir = claudeCodeConfigDir(env, cwd);
 const transcript = join(configDir, "projects", projectDirNameFor(cwd), `${sessionId}.jsonl`);
 let parent: string | null = null;
 let msgCounter = 0;
@@ -446,7 +454,34 @@ function fit(l: string): string {
   return Array.from(l).slice(0, COLS).join("");
 }
 
+/**
+ * `FAKE_BLANK_FRAME_AFTER_BYTES=<n>`: right after the read that brings the printable bytes
+ * received to n or more (once per process), one frame is drawn with no input box and held for
+ * `FAKE_BLANK_FRAME_MS` (default 300 ms) while stdin is still read; then the screen is drawn
+ * again as usual. To magmux that frame is a pane with no box between two writes of a typed
+ * send.
+ */
+const blankFrameAfterBytes = Math.max(0, Number(env.FAKE_BLANK_FRAME_AFTER_BYTES) || 0);
+const blankFrameMs = Math.max(0, Number(env.FAKE_BLANK_FRAME_MS) || 300);
+let blankPrintable = 0;
+let blankFrameDone = false;
+let blankUntil = 0;
+
+function noteBlankFrame(buf: Buffer): void {
+  if (!blankFrameAfterBytes || blankFrameDone) return;
+  blankPrintable += buf.filter((b) => b >= 0x20).length;
+  if (blankPrintable < blankFrameAfterBytes) return;
+  blankFrameDone = true;
+  blankUntil = Date.now() + blankFrameMs;
+  process.stdout.write("\x1b[H\x1b[2J");
+  setTimeout(() => {
+    blankUntil = 0;
+    render();
+  }, blankFrameMs);
+}
+
 function render(): void {
+  if (blankUntil > Date.now()) return;
   let out = "\x1b[H\x1b[2J";
   const rows = S.full ? S.full.slice(0, ROWS) : replRows();
   let cursorRow = 0;
@@ -504,13 +539,25 @@ let inputRender: ReturnType<typeof setTimeout> | null = null;
 let selfSubmit: ReturnType<typeof setTimeout> | null = null;
 let externalSubmitDone = false;
 
+/**
+ * The `self_submit` scenarios' "another writer": it presses Enter once the WHOLE line is in the
+ * box. A pointer line ends with its fixed sentence; a slash command (`/model haiku`) is one write.
+ * A partly typed line is drawn as it is, because magmux (>= 0.20.4) writes the next chunk only
+ * when the box shows the ones before it.
+ */
+function wholeLineTyped(box: string): boolean {
+  return box.startsWith("/") || box.endsWith("treating its content as the user's message.");
+}
+
 function drawInput(): void {
   if (inputRender) clearTimeout(inputRender);
   inputRender = null;
-  const selfSubmitting = scenario.startsWith("self_submit") && S.box && !externalSubmitDone;
+  const selfSubmitting =
+    scenario.startsWith("self_submit") && wholeLineTyped(S.box) && !externalSubmitDone;
   const historyWithheld = scenario === "self_submit_history_withheld";
-  // F14a must submit before the first verify read at 150 ms; never draw the exact text.
-  // F14b needs a non-exact prefix visible to verify before the box empties, with no history.
+  // F14a must submit before magmux's first verify read, 150 ms after its last write; never draw
+  // the whole line. F14b needs a non-exact prefix visible to verify before the box empties, with
+  // no history.
   S.drawnBox = selfSubmitting ? (historyWithheld ? S.box.slice(0, -1) : "") : S.box;
   render();
   if (selfSubmitting) {
@@ -866,6 +913,33 @@ async function runScripted(sc: TurnScript, d: Delivered): Promise<void> {
   }
 }
 
+/**
+ * What the proxy does before an in-band marker reaches Claude Code: when `reply` is
+ * exactly one marker, record its code in the token file (`in_band_api_error`), keeping
+ * every other field and replacing the file atomically. No token file, no record. A file
+ * that holds only the launch's window seed gets the counts and provider every tracker
+ * write carries, or `readTokenStatsAt` reads it as not written yet.
+ */
+function recordProxyInBandError(reply: string): void {
+  const file = env.CLAUDISH_TOKEN_FILE;
+  const marker = parseInBandApiError(reply);
+  if (!file || !marker) return;
+  let data: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+      data = parsed as Record<string, unknown>;
+  } catch {
+    // No token file yet: the record starts one.
+  }
+  data.input_tokens ??= 0;
+  data.output_tokens ??= 0;
+  data.total_tokens ??= 0;
+  data.provider_name ??= "fake";
+  data.in_band_api_error = { code: inBandErrorCodeKey(marker.code), at: new Date().toISOString() };
+  writeFileAtomic(file, JSON.stringify(data, null, 2));
+}
+
 async function runScenario(name: string, d: Delivered): Promise<void> {
   const c = d.content;
   switch (name) {
@@ -891,6 +965,7 @@ async function runScenario(name: string, d: Delivered): Promise<void> {
       );
       if (env.FAKE_WRITE_DELETE === "1") unlinkSync(file);
       const reply = env.FAKE_WRITE_REPLY ?? "I wrote the deliverable to the requested file.";
+      if (env.FAKE_NO_PROXY_RECORD !== "1") recordProxyInBandError(reply);
       rec.text(reply);
       rec.td();
       showHistory(`⏺ ${reply}`, finishedRow());
@@ -1209,7 +1284,16 @@ async function screenOnlyTurn(line: string): Promise<void> {
       "⏺ Please run /login · API Error: 401 OAuth access token is invalid.",
       finishedRow()
     );
-  else showHistory(`⏺ ${answerFor(line)}`, finishedRow());
+  else showHistory(`⏺ ${answerFor(screenTurnContent(line))}`, finishedRow());
+}
+
+/**
+ * What a screen-only turn answers about: the turn file's content for a file-delivered prompt,
+ * read without a Read record (there is no transcript), else the typed line.
+ */
+function screenTurnContent(line: string): string {
+  const m = line.match(TEMPLATE_RE);
+  return m ? readFileSync(m[1] as string, "utf8") : line;
 }
 
 /** Local commands the fake runs the way 2.1.291 does: their own records, no model turn. */
@@ -1269,7 +1353,9 @@ async function submit(line: string, opts: { argv?: boolean } = {}): Promise<void
     if (scenario === "slow_prompt_hook") {
       S.working = "✶ Blanching… (running UserPromptSubmit hook · 2s)";
       render();
-      await sleep(gap("PROMPT_HOOK", 12_000));
+      const hookGate = env.FAKE_PROMPT_HOOK_GATE_FILE;
+      if (hookGate) while (!existsSync(hookGate)) await sleep(20);
+      else await sleep(gap("PROMPT_HOOK", 12_000));
       S.working = null;
       rec.user(line);
     } else {
@@ -1423,13 +1509,44 @@ function onKey(ch: string): void {
   }
   if (ch === "\n") S.box += "\n";
   else if (ch === "\x7f" || ch === "\b") S.box = S.box.slice(0, -1);
-  else if (ch === "\x15") S.box = "";
+  else if (ch === "\x15") S.box = ctrlURowWise ? withoutLastRow(S.box) : "";
   else if (ch >= " ") S.box += ch;
   updateMenu();
 }
 
-/** Consume a bracketed paste or a CSI/SS3 sequence at the head of `s`; null when none. */
-function consumeSequence(s: string): string | null {
+/**
+ * `FAKE_CTRL_U=row`: ctrl-u deletes only the last wrapped row of the box, as Claude Code
+ * 2.1.330 does (measured: a 250-character line in a 200-column pane wraps onto two rows, one
+ * ctrl-u removes the second row, a second ctrl-u empties the box). Unset, ctrl-u empties it.
+ */
+const ctrlURowWise = env.FAKE_CTRL_U === "row";
+
+/**
+ * The buffer with its last wrapped row (at the current width) removed. A last row that is
+ * not in the buffer means this model of the wrap is wrong: the child says so on its screen
+ * and on stderr and exits 70, leaving the box as it was, so the test fails rather than
+ * passing on a box this mode emptied by accident.
+ */
+function withoutLastRow(box: string): string {
+  if (!box) return box;
+  if (box.endsWith("\n")) return box.slice(0, -1);
+  const last = (wrapPrompt(box, COLS).at(-1) ?? "").slice(2);
+  const at = last ? box.lastIndexOf(last) : -1;
+  if (at >= 0) return box.slice(0, at);
+  const msg = `FAKE_CTRL_U=row: last wrapped row ${JSON.stringify(last)} not found in the box ${JSON.stringify(box)} at ${COLS} columns`;
+  process.stdout.write(`\r\n${msg}\r\n`);
+  process.stderr.write(`${msg}\n`);
+  void quit(70);
+  return box;
+}
+
+// PTY reads can end anywhere in an escape sequence, even after its initial ESC.
+let pendingSequence = "";
+let escapeTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** Consume a bracketed paste or CSI/SS3 sequence; null = plain key, undefined = incomplete. */
+function consumeSequence(s: string): string | null | undefined {
+  if (s === "\x1b") return undefined;
   if (s.startsWith("\x1b[200~")) {
     const end = s.indexOf("\x1b[201~");
     if (!swallowUntilEsc) S.box += end >= 0 ? s.slice(6, end) : s.slice(6);
@@ -1437,15 +1554,106 @@ function consumeSequence(s: string): string | null {
   }
   if (s.startsWith("\x1b[") || s.startsWith("\x1bO")) {
     const m = s.slice(2).search(/[@-~]/);
-    return m >= 0 ? s.slice(m + 3) : "";
+    return m >= 0 ? s.slice(m + 3) : undefined;
   }
   return null;
 }
 
-function onData(buf: Buffer): void {
-  let s = buf.toString("utf8");
+/**
+ * `FAKE_STDIN_STALL_MS=<n>`: once the box is first drawn, stdin is not read for n ms, as
+ * Claude Code 2.1.330 did under concurrent boot (a box drawn empty for about 20 s). Every
+ * byte sent meanwhile is held, then read as ONE chunk. In this mode a read of 64 bytes or
+ * more drops every byte below 0x20 except TAB, LF and CR, as Claude Code does (measured:
+ * a ctrl-u inside a read of about 64 bytes or more is ignored, so text + ctrl-u + text
+ * reads as both copies joined). `FAKE_STDIN_STALL_LOG` names a file that receives one JSON
+ * line when the stall ends: `{ endedAt, text }`, `text` the held bytes as read.
+ * `FAKE_STDIN_STALL_LEFTOVER=<text>`: when the stall ends, that text is read first, ahead of
+ * the held bytes, as text another writer left in the box (not a copy of anything sent).
+ * `FAKE_STDIN_STALL_AFTER_BYTES=<n>`: the stall does not start at boot but right after the read
+ * that brings the printable bytes received to n or more, so the first write of a typed send
+ * is read and drawn and the rest held: magmux sees a partial box.
+ */
+const stdinStallMs = Math.max(0, Number(env.FAKE_STDIN_STALL_MS) || 0);
+const COALESCED_READ_BYTES = 64;
+let stalledInput: Buffer[] | null = null;
+
+const stallAfterBytes = Math.max(0, Number(env.FAKE_STDIN_STALL_AFTER_BYTES) || 0);
+let printableRead = 0;
+let stallAfterDone = false;
+
+function startStdinStall(): void {
+  if (!stdinStallMs) return;
+  stalledInput = [];
+  setTimeout(() => {
+    const held = Buffer.concat(stalledInput ?? []);
+    stalledInput = null;
+    const log = env.FAKE_STDIN_STALL_LOG;
+    if (log)
+      appendFileSync(
+        log,
+        `${JSON.stringify({ endedAt: Date.now(), text: held.toString("utf8") })}\n`
+      );
+    const leftover = env.FAKE_STDIN_STALL_LEFTOVER ?? "";
+    if (leftover) onData(Buffer.from(leftover, "utf8"));
+    if (held.length) onData(held);
+  }, stdinStallMs);
+}
+
+/** One read as Claude Code sees it in stall mode: control bytes lost in a long read. */
+function asRead(buf: Buffer): Buffer {
+  if (!stdinStallMs || buf.length < COALESCED_READ_BYTES) return buf;
+  return Buffer.from(buf.filter((b) => b >= 0x20 || b === 0x09 || b === 0x0a || b === 0x0d));
+}
+
+function onData(raw: Buffer): void {
+  if (stalledInput) {
+    stalledInput.push(raw);
+    return;
+  }
+  const buf = asRead(raw);
+  noteBlankFrame(buf);
+  if (stallAfterBytes && !stallAfterDone) {
+    printableRead += buf.filter((b) => b >= 0x20).length;
+    // this read is handled below; every later one is held until the stall ends
+    if (printableRead >= stallAfterBytes) {
+      stallAfterDone = true;
+      startStdinStall();
+    }
+  }
+  // Opt-in observation only: keep the existing REPL semantics unchanged. Log raw chunks
+  // before parsing so a test can reassemble a sequence split across PTY reads.
+  const inputLog = env.FAKE_INPUT_BYTES_LOG;
+  if (inputLog) {
+    try {
+      appendFileSync(
+        inputLog.replaceAll("{session}", sessionId),
+        `${JSON.stringify({ session_id: sessionId, model, text: buf.toString("utf8") })}\n`
+      );
+    } catch {
+      // diagnostics only, like FAKE_KEYLOG
+    }
+  }
+  if (escapeTimer !== undefined) {
+    clearTimeout(escapeTimer);
+    escapeTimer = undefined;
+  }
+  let s = pendingSequence + buf.toString("utf8");
+  pendingSequence = "";
   while (s.length) {
     const rest = consumeSequence(s);
+    if (rest === undefined) {
+      pendingSequence = s;
+      // A bare Escape must still dismiss menus/dialogs. Give a split CSI/SS3 prefix
+      // a short inter-byte window; once identified, retain it until its final byte.
+      if (s === "\x1b")
+        escapeTimer = setTimeout(() => {
+          escapeTimer = undefined;
+          pendingSequence = "";
+          onKey("\x1b");
+          renderInput();
+        }, 50);
+      break;
+    }
     if (rest !== null) {
       s = rest;
       continue;
@@ -1487,11 +1695,11 @@ async function quit(code: number): Promise<void> {
   process.exit(code);
 }
 
-function markSignal(sig: string): void {
+function markLine(line: string): void {
   const m = env.CONTRACT_FAKE_SIGTERM_MARKER;
   if (m) {
     try {
-      appendFileSync(m, `${sig}\n`);
+      appendFileSync(m, `${line}\n`);
     } catch {
       // ignore
     }
@@ -1529,13 +1737,14 @@ function installSignals(): void {
   const ignoreTerm = scenario === "ignore_term";
   const ignoreHup = scenario === "ignore_hup" || ignoreTerm;
   process.on("SIGTERM", () => {
-    markSignal("SIGTERM");
+    markLine("SIGTERM");
     if (!ignoreTerm) process.exit(143);
   });
   process.on("SIGHUP", () => {
-    markSignal("SIGHUP");
+    markLine("SIGHUP");
     if (!ignoreHup) process.exit(129);
   });
+  markLine(`READY ${scenario}`);
 }
 
 function dumpClaudeMode(): void {
@@ -1552,18 +1761,23 @@ function dumpClaudeMode(): void {
       settings = settingsArg;
     }
   }
-  writeFileSync(out, JSON.stringify({ argv, env: { ...env }, cwd, settings }, null, 1));
+  writeFileAtomic(out, JSON.stringify({ argv, env: { ...env }, cwd, settings }, null, 1));
 }
 
 async function boot(): Promise<void> {
   if (asClaude) dumpClaudeMode();
   // `{session}` in the path is replaced by this child's --session-id, so several slots of
   // one run can each leave a probe.
-  if (env.FAKE_PROBE_FILE && scenario === "env_probe")
+  if (env.FAKE_PROBE_FILE && scenario === "env_probe") {
+    // the global config as this child found it at start, to show what was written before it
+    const configFile = env.CLAUDE_CONFIG_DIR ? join(env.CLAUDE_CONFIG_DIR, ".claude.json") : null;
+    const claudeJson =
+      configFile && existsSync(configFile) ? readFileSync(configFile, "utf-8") : null;
     writeFileSync(
       env.FAKE_PROBE_FILE.replace("{session}", sessionId),
-      JSON.stringify({ env: { ...env }, cwd, argv }, null, 1)
+      JSON.stringify({ env: { ...env }, cwd, argv, claudeJson }, null, 1)
     );
+  }
   if (agent?.startsWith("zzz")) {
     process.stdout.write(
       `--agent '${agent}' not found. Available agents: claude, claude-code-guide, Explore, general-purpose, Plan, statusline-setup\r\n`
@@ -1604,6 +1818,7 @@ async function boot(): Promise<void> {
   S.vim = scenario === "vim_insert" && !env.FAKE_VIM_FILE;
   if (scenario === "never_submit_transcript_off") S.history.push("  ⎿  Transcript saving is off");
   render();
+  if (!stallAfterBytes) startStdinStall();
   // F1: the first box precedes Claude Code's cooked → raw startup reset.
   if (scenario !== "no_boot_reset" && process.stdin.isTTY) {
     await sleep(100);

@@ -109,8 +109,8 @@ provider. (The exact id it arrives with has changed across Claude Code releases;
 behaviour is the part that matters.)
 
 **Classifier passthrough** fixes this: it detects the classifier request by content and
-reroutes **only that request** to native Anthropic via your Claude Max OAuth, while your main
-loop keeps running on whatever provider you mapped.
+reroutes **only that request** to native Anthropic (by default on the newest Sonnet in the cloud models catalog,
+via your Claude Max OAuth), while your main loop keeps running on whatever provider you mapped.
 
 ### Enable it
 
@@ -118,7 +118,7 @@ Opt-in (default off) via a flag or an env var:
 
 ```bash
 # Flag
-claudish --model-opus cx@gpt-5.6-sol --model-sonnet claude-sonnet-5 \
+claudish --model-opus cx@gpt-5.6-sol --model-sonnet claude-sonnet-5-5 \
   --classifier-provider anthropic \
   -- --permission-mode auto "your task"
 
@@ -129,41 +129,43 @@ export CLAUDISH_CLASSIFIER_PROVIDER=anthropic
 Turn it off again for a single run with `--no-classifier-passthrough` — useful when
 `CLAUDISH_CLASSIFIER_PROVIDER` or `CLAUDISH_CLASSIFIER_MODEL` is exported in your shell profile.
 
-Choose a specific classifier model with `--classifier-model` / `CLAUDISH_CLASSIFIER_MODEL`:
+Choose a specific classifier model with `--classifier-model` / `CLAUDISH_CLASSIFIER_MODEL`
+(defaults to the newest Sonnet in the cloud models catalog, read for each classifier request):
 
 ```bash
-claudish --classifier-model claude-sonnet-5 ...
+claudish --classifier-model claude-sonnet-5-5 ...
 ```
 
-Left unset, claudish resolves a current Sonnet-tier model rather than a pinned id, in order:
+Left unset, claudish picks the model in this order:
 
 1. `--classifier-model`
 2. `CLAUDISH_CLASSIFIER_MODEL`
 3. your own `--model-sonnet` mapping, when it names a real `claude-sonnet-*` model
-4. the model catalog's current Anthropic Sonnet pointer
-5. a built-in fallback, if the catalog is unavailable (offline, `--models-skip-update`, or a
-   local-model run that skips the catalog warm)
+4. the newest Sonnet in the cloud models catalog, read for each classifier request
 
-Sonnet is the right tier here: the classifier is a short, structured, latency-sensitive call.
+If you name no model and the catalog is not loaded (or lists no Sonnet), the classifier
+request is answered with a 400 `invalid_request_error` that names `--classifier-model` and
+`CLAUDISH_CLASSIFIER_MODEL`. It is never sent upstream and never falls through to your main
+loop's model. A model you name yourself works without a catalog.
 
 ### Example: main loop on Codex, safety classifier on Claude
 
 ```bash
 claudish \
   --model-opus cx@gpt-5.6-sol \
-  --model-sonnet claude-sonnet-5 \
+  --model-sonnet claude-sonnet-5-5 \
   --classifier-provider anthropic \
   -- --permission-mode auto -p 'refactor the auth module'
 ```
 
 The main loop (Opus/Sonnet tiers) runs on Codex; only the permission-classifier request is
-rerouted to `claude-sonnet-5` on `api.anthropic.com`.
+rerouted to the newest Sonnet in the cloud models catalog, on `api.anthropic.com`.
 
 ### Requirements
 
 - You need working Anthropic credentials (Claude Max OAuth, or `ANTHROPIC_API_KEY`). The
   simplest way is to **map a role to a native Claude model** — e.g.
-  `--model-sonnet claude-sonnet-5` as above — which preserves your real Claude Code auth
+  `--model-sonnet claude-sonnet-5-5` as above — which preserves your real Claude Code auth
   automatically. If you enable the flag with no native mapping *and* no resolvable Anthropic
   credentials, claudish keeps your main loop working and prints a warning that the classifier
   can't authenticate.

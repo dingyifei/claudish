@@ -62,11 +62,25 @@ export type AccountStoreKind = "keychain" | "file" | "legacy-codex-file";
 export interface AccountIdentity {
   /** Anthropic's account uuid, when the profile endpoint reported one. */
   accountUuid?: string;
+  /**
+   * Anthropic's organization uuid: with `accountUuid`, which Claude login the
+   * row is (`claude-identity.ts`). Absent on a row registered before rows kept it.
+   */
+  organizationUuid?: string;
+  /** The organization's name, for display; never its uuid. */
+  orgName?: string;
   /** `chatgpt-account-id`, extracted from the Codex id_token. */
   chatgptAccountId?: string;
   email?: string;
   /** Plan name as the vendor reports it (`pro`, `max`, `plus`) — display only. */
   plan?: string;
+  /** A Claude organization's rate-limit tier as reported (`default_claude_max_20x`) — display only. */
+  rateLimitTier?: string;
+  /**
+   * A Claude organization's plan name as Anthropic names it for display
+   * (`organization.plan_display_name`, shown as `Claude <planName>`) — display only.
+   */
+  planName?: string;
 }
 
 /**
@@ -89,10 +103,30 @@ export interface AccountRecord {
   /**
    * True for the Codex `default` account SYNTHESIZED in memory from
    * `~/.claudish/codex-oauth.json`. It is never written into `config.json`, and
-   * `account remove` refuses it without `--delete-file`.
+   * `remove` refuses it without `--delete-file`.
    */
   legacy: boolean;
+  /**
+   * Claude accounts only: this account's own maximum, per window slot (`5h`,
+   * `7d`), a fraction in (0, 1]. Absent: the pool's shared threshold applies.
+   */
+  maxUsageByWindow?: Record<string, number>;
 }
+
+/** A Claude account's own maximum, percent used per window; absent = none. */
+export interface AccountMaximum {
+  "5h"?: number;
+  "7d"?: number;
+}
+
+/** A change: a number (integer 1..100) sets the window, null clears it, absent leaves it. */
+export interface AccountMaximumChange {
+  "5h"?: number | null;
+  "7d"?: number | null;
+}
+
+/** The window slots an account maximum may name, in display order. */
+export const ACCOUNT_MAXIMUM_SLOTS = ["5h", "7d"] as const;
 
 /** The identity a request carries so its outcome lands on the right account. */
 export interface AccountRef {
@@ -206,12 +240,19 @@ export interface SubscriptionAccountsEntry {
   switchAt?: number;
   /** Per-window override, keyed on `UsageWindow.slot`. */
   switchAtByWindow?: Record<string, number>;
-  /** ISO 8601 — the one-time notice shown on the first `account add`. */
+  /** ISO 8601 — the one-time notice shown on the first `add`. */
   noticeAcceptedAt?: string;
   /** Durable opt-out from synthesizing the legacy Codex file after removal. */
   legacyCodexSuppressed?: boolean;
   /** The allowance model's selection strategy. Absent means `sticky`. */
   strategy?: StrategyName;
+  /**
+   * The pinned priority order, account ids best first (`priority.ts`): the order the switching
+   * rule fills accounts in. Absent: the measured order.
+   */
+  priority?: string[];
+  /** Claude only: follow Claude Code's login on exhaustion. Absent means `on`. */
+  follow?: "on" | "off";
   /** Bumped by every account-list mutation, so a reader can detect one. */
   generation: number;
   accounts: Array<{
@@ -221,6 +262,8 @@ export interface SubscriptionAccountsEntry {
     store: AccountStoreKind;
     enabled?: boolean;
     addedAt: string;
+    /** Claude only: this account's own maximum per window slot, a fraction in (0, 1]. */
+    maxUsageByWindow?: Record<string, number>;
   }>;
 }
 
@@ -228,8 +271,40 @@ export type SubscriptionAccountsConfig = Partial<
   Record<AccountProvider, SubscriptionAccountsEntry>
 >;
 
-/** The default switch threshold, as a fraction. Per window. */
-export const DEFAULT_SWITCH_AT = 0.9;
+/**
+ * The default switch threshold, as a fraction. Per window. At 1.0 an account
+ * stays in use until a window is full or the vendor refuses the request; a
+ * pool or account value set below it switches earlier.
+ */
+/** The quantum of a usage reading: whole percent, for every provider read today. */
+export const READING_QUANTUM = 0.01;
+/**
+ * The default switch-at of every window, every provider: 1 − the reading quantum. With whole-
+ * percent readings and a vendor that refuses at 100 %, the last percent is not usable: 99 % is
+ * the account's full.
+ */
+export const DEFAULT_SWITCH_AT = 1 - READING_QUANTUM;
+
+/**
+ * A switch-at typed as a whole percent → the stored fraction. 100 is the account's full, which is
+ * DEFAULT_SWITCH_AT: a switch at the vendor's own 100 % would come after it refuses requests.
+ */
+export function switchAtFromPercent(percent: number): number {
+  return Math.min(percent / 100, DEFAULT_SWITCH_AT);
+}
+
+/** A switch-at fraction → the whole percent shown: DEFAULT_SWITCH_AT and above read 100. */
+export function switchAtPercent(fraction: number): number {
+  return fraction >= DEFAULT_SWITCH_AT - 1e-9 ? 100 : Math.round(fraction * 100);
+}
+
+/** The default switch-at of `provider`'s pool: DEFAULT_SWITCH_AT, the same for every provider. */
+export function defaultSwitchAtFor(_provider: AccountProvider): number {
+  return DEFAULT_SWITCH_AT;
+}
+
+/** The refusal for a usage threshold that is not a whole percent from 1 to 100. */
+export const SWITCH_AT_REFUSAL = "A threshold is a whole percent from 1 to 100";
 
 /**
  * `^[a-z0-9]{12}$` — generated, opaque, never user-supplied.
@@ -253,5 +328,18 @@ export const ACCOUNT_ID_PATTERN = /^[a-z0-9]{12}$/;
  */
 export const LEGACY_CODEX_ACCOUNT_ID = "legacy-codex";
 
-/** `^[\w][\w .-]{0,31}$` — user-facing, unique per vendor. */
-export const ACCOUNT_LABEL_PATTERN = /^[\w][\w .-]{0,31}$/;
+/** User-facing, unique per vendor; defined once in `account-label.ts`. */
+export { ACCOUNT_LABEL_PATTERN } from "./account-label.js";
+
+/**
+ * A vendor claim (an email, an account id, a plan) as it may reach a terminal:
+ * C0 control bytes, DEL and C1 (0x7f-0x9f) are dropped.
+ */
+export function printable(text: string): string {
+  return [...text]
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code > 0x1f && !(code >= 0x7f && code <= 0x9f);
+    })
+    .join("");
+}

@@ -4,35 +4,26 @@
 //
 // Detection itself lives in hooks/harness.ts, with every other Claude Code
 // prompt anchor we match on. This module owns configuration and the payload
-// rewrite, and stays dependency-light (a type import plus the synchronous
-// catalog reader) so it can be unit-tested in isolation and imported from the
-// auth gate without dragging in cli.ts / proxy-server.ts.
+// rewrite, and stays dependency-light (a type import only) so it can be
+// unit-tested in isolation and imported from the auth gate without dragging in
+// cli.ts / proxy-server.ts.
 
-import { findEntryByAlias } from "./providers/catalog-query.js";
 import type { ClaudishConfig } from "./types.js";
 
-/**
- * Curated "current Anthropic sonnet tier" pointer in the hosted slim catalog.
- * The `~<provider>/<family>-latest` alias family is maintained in models-index.
- * Pinned here as ONE string so a catalog convention change is a one-line edit —
- * the model id itself is never pinned.
- */
-const SONNET_LATEST_ALIAS = "~anthropic/claude-sonnet-latest";
-
-/**
- * LAST RESORT only, and the only concrete model id in this file. Reached when
- * no flag, env, or sonnet role mapping applies AND the catalog is cold — which
- * is legitimate: `--models-skip-update` and local (`ollama@` / `lmstudio@`)
- * models skip the launcher's catalog warm entirely (see catalog-warm.ts
- * `shouldWarmCatalog`).
- */
-const FALLBACK_CLASSIFIER_MODEL = "claude-sonnet-5";
+/** The client message when no model is named and the catalog holds no Sonnet to use. */
+export const NO_CLASSIFIER_MODEL_MESSAGE =
+  "claudish cannot choose a model for the auto-mode permission classifier: the cloud models " +
+  "catalog is not loaded or lists no Sonnet. Name one with --classifier-model <model> or " +
+  "CLAUDISH_CLASSIFIER_MODEL.";
 
 export interface ClassifierConfig {
   /** Whether classifier passthrough is active for this session. */
   enabled: boolean;
-  /** Native Claude model id the classifier request is rewritten onto. */
-  model: string;
+  /**
+   * The native Claude model id the user named. Undefined: the proxy uses the newest
+   * Sonnet in the cloud models catalog, read for each classifier request.
+   */
+  model?: string;
 }
 
 type ClassifierConfigInput = Pick<
@@ -66,35 +57,23 @@ function isSonnetFamilyId(spec: string | undefined): spec is string {
 }
 
 /**
- * Resolve the model the classifier is rewritten onto, in priority order:
+ * Resolve the model the user named for the classifier, in priority order:
  *
  *   1. `--classifier-model <m>`
  *   2. `CLAUDISH_CLASSIFIER_MODEL`
  *   3. the session's own `--model-sonnet` mapping, if it is a real sonnet id —
  *      the docs already tell users to map that role to preserve their OAuth, so
  *      an explicit mapping is honoured before any lookup
- *   4. the catalog's current sonnet-tier pointer
- *   5. FALLBACK_CLASSIFIER_MODEL
  *
- * EVERY tier is synchronous, and that is load-bearing: this feeds
- * `classifierPassthroughEnabled()` → `shouldPreserveNativeAuth()` →
- * `isProxyAuthMode()`, which is exported sync and asserted sync in tests. An
- * async catalog lookup here would cascade `await` through the auth gate.
+ * Undefined otherwise: the proxy then reads the newest Sonnet from the cloud
+ * models catalog for each classifier request. A catalog default is not resolved
+ * here, because this runs at startup, possibly before the catalog has loaded.
+ * Synchronous on purpose: this feeds the auth gate, which is sync.
  */
-export interface ClassifierModelDeps {
-  /**
-   * Catalog alias lookup. Injectable so tests can exercise the catalog tier
-   * without a process-wide module mock — `mock.module` would leave this file's
-   * import patched for every suite that runs after it in the same process.
-   */
-  lookupAlias?: (alias: string) => { modelId: string } | null;
-}
-
 export function resolveClassifierModel(
   config: ClassifierConfigInput,
-  env: NodeJS.ProcessEnv = process.env,
-  deps: ClassifierModelDeps = {}
-): string {
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
   const flagModel = config.classifierModel?.trim();
   if (flagModel) return flagModel;
 
@@ -104,20 +83,7 @@ export function resolveClassifierModel(
   const sonnetRole = config.modelSonnet?.trim();
   if (isSonnetFamilyId(sonnetRole)) return sonnetRole.trim();
 
-  // A syntactically valid but structurally malformed catalog cache would throw
-  // inside the lookup (entries are cast, not validated). A corrupt cache must
-  // never block launch, so fall through to the literal.
-  try {
-    const lookupAlias = deps.lookupAlias ?? findEntryByAlias;
-    const latest = lookupAlias(SONNET_LATEST_ALIAS)?.modelId;
-    // The pointer can name an aggregator route (e.g. `openrouter-router-claude-sonnet-latest`),
-    // which api.anthropic.com rejects; only a native Claude id is usable here.
-    if (isNativeClaudeModelId(latest)) return latest;
-  } catch {
-    // fall through
-  }
-
-  return FALLBACK_CLASSIFIER_MODEL;
+  return undefined;
 }
 
 /**
@@ -153,12 +119,11 @@ function classifierEnabled(
 /** Resolve the full classifier-passthrough configuration for this session. */
 export function resolveClassifierConfig(
   config: ClassifierConfigInput,
-  env: NodeJS.ProcessEnv = process.env,
-  deps: ClassifierModelDeps = {}
+  env: NodeJS.ProcessEnv = process.env
 ): ClassifierConfig {
   return {
     enabled: classifierEnabled(config, env),
-    model: resolveClassifierModel(config, env, deps),
+    model: resolveClassifierModel(config, env),
   };
 }
 

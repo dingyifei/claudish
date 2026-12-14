@@ -4,7 +4,7 @@
  * the deployed strategy, so opus H1 and gpt #2 cannot arise by construction
  * (revision 2 item 3) — except under `lookahead`, whose alerts simulate `ebr`
  * until its cold evaluation fits the budget (`alertStrategy`, disclosed in
- * `account forecast`).
+ * `usage codex --forecast`).
  *
  * - **`gaps`** simulates demand `d_k = ρ·f_{h(k)}` over `H = min(max(max_a R_g
  *   + 24h, now + 96h), now + SIM_MAX_STEPS h)` and returns EVERY blocked run,
@@ -37,14 +37,30 @@
  *   gpt #8); else the largest cut φ on {0.9 … 0.1} with no 7d gap ≥ 1 h at φ
  *   and at every grid point below it; the smallest pause on {1 … 12 h, every 6 h
  *   to 48 h, then every 12 h to H} (both coarser than §1.9: the 0.5 s budget).
+ * - **Safe pace** (`paceScan`, only when `opts.pace` asks and no alert is
+ *   active): the highest tested ρ whose `ρ·f` has no 7d gap ≥ 1 h over H, the
+ *   remedy's criterion and its no-monotonicity rule. A gap at ρ_L scans the
+ *   remedy's own cut grid on ρ_L (`cutScan`), so the value does not jump when
+ *   the alert is raised. Otherwise the anchor is max(ρ_L, ρ_C), ρ_C the pool's
+ *   refill throughput, so a light user's decayed rate cannot pull the answer
+ *   down: a clean anchor is doubled up to PACE_MAX_MULT × until a rate gaps,
+ *   then bisected PACE_BISECT_STEPS times; a gapping one is bisected down
+ *   towards ρ_L. At most 11 `gapsOn`, reused while `inputsKey` holds.
  */
 
 import { accountViews, isRead, strongBetas, usable, windowRates } from "./capacity.js";
-import { alertStrategy, trajPaths } from "./constants.js";
-import { seedOf, viewsDigest } from "./digest.js";
+import {
+  MIN_PATH_SHARE,
+  PACE_BISECT_STEPS,
+  PACE_MAX_MULT,
+  SLOWER_FACTOR,
+  alertStrategy,
+  trajPaths,
+} from "./constants.js";
+import { seedOf, thresholdsDigest, viewsDigest } from "./digest.js";
 import { type DemandModel, demandModel, quantilesOf, sampleDemandPath } from "./forecast.js";
 import { fnvHex, mulberry32, sampleLognormal } from "./prng.js";
-import { burnRates, localHourFn, profileFor } from "./profile.js";
+import { burnRates, demandDigest, localHourFn, profileFor } from "./profile.js";
 import { simulate } from "./simulate.js";
 import { evidenceOf } from "./state.js";
 import { hourStart } from "./step.js";
@@ -66,6 +82,7 @@ import type {
   GapEval,
   LevelMemory,
   Ms,
+  PaceResult,
   Quantiles,
   Remedy,
   Transition,
@@ -80,8 +97,6 @@ const REMEDY_MIN_GAP_MS = HOUR_MS;
  * 60 %", and a 5-point step never changes which advice is printed.
  */
 const CUT_GRID = Array.from({ length: 9 }, (_, i) => Number(((i + 1) * 0.1).toFixed(1)));
-/** Gap quantiles need a qualifying gap on at least this share of paths. */
-const MIN_PATH_SHARE = 0.1;
 const EPISODE_BUCKET_MS = 6 * HOUR_MS;
 
 // ---------------------------------------------------------------------------
@@ -546,6 +561,265 @@ interface RemedyScan {
 }
 
 /**
+ * The largest cut φ on CUT_GRID with no 7d gap ≥ 1 h at `φ·rate` and at every
+ * grid point below it (ascending, stopping at the first gap); null when 0.1
+ * already gaps. Shared by the remedy and the safe pace, so the two cannot
+ * disagree on one input. Yields after every simulation.
+ */
+function* cutScan(
+  ctx: GapContext,
+  rate: number,
+  cfg: AllowanceConfig
+): Generator<void, number | null> {
+  let cut: number | null = null;
+  for (const phi of CUT_GRID) {
+    const gs = gapsOn(
+      ctx,
+      ctx.factors.map((f) => phi * rate * f),
+      cfg
+    );
+    yield;
+    if (hasGap(gs)) break;
+    cut = phi;
+  }
+  return cut;
+}
+
+/**
+ * ρ_C, the pool's refill throughput in the simulation's unit per hour: Σ over
+ * read accounts of the governing window's capacity (1/β_g in cu, 1 in
+ * account-fraction) over its length in hours. An account whose governing
+ * length is unknown adds nothing.
+ */
+function refillThroughput(ctx: GapContext): number {
+  let total = 0;
+  for (const v of ctx.views.filter(isRead)) {
+    const g = v.windows.find((w) => w.key === v.governing);
+    if (!g || g.lengthMinutes === null || g.lengthMinutes <= 0) continue;
+    const beta = ctx.unit === "cu" ? v.beta[g.key]?.value : undefined;
+    const capacity = beta !== undefined && beta > 0 ? 1 / beta : 1;
+    total += capacity / (g.lengthMinutes / 60);
+  }
+  return total;
+}
+
+/**
+ * The safe pace (see the header), in the simulation's unit per hour. `ev` is
+ * the evaluation's own gap evaluation, so ρ_L's cleanliness costs nothing.
+ * Every tested clean rate stays below every tested gapping one, so the
+ * no-monotonicity rule holds over the tested set; a clean band above a
+ * gapping point can be missed, which under-reports (the safe direction).
+ * null when no positive anchor exists. Yields after every simulation.
+ */
+function* paceScan(
+  ctx: GapContext,
+  ev: GapEval,
+  rates: BurnRates,
+  cfg: AllowanceConfig
+): Generator<void, { rate: number; basis: PaceResult["basis"] } | null> {
+  const rhoL = Number.isFinite(rates.long) && rates.long > 0 ? rates.long : 0;
+  if (rhoL > 0 && hasGap(ev.long)) {
+    const cut = yield* cutScan(ctx, rhoL, cfg);
+    return { rate: cut === null ? 0 : cut * rhoL, basis: "cut-scan" };
+  }
+  const anchor = Math.max(rhoL, refillThroughput(ctx));
+  if (!(anchor > 0) || !Number.isFinite(anchor)) return null;
+  const clean = (rho: number) =>
+    !hasGap(
+      gapsOn(
+        ctx,
+        ctx.factors.map((f) => rho * f),
+        cfg
+      )
+    );
+  // ρ_L is clean by `ev`; a refill anchor above it is tested first.
+  if (anchor > rhoL) {
+    const ok = clean(anchor);
+    yield;
+    if (!ok) return { rate: yield* bisect(rhoL, anchor, clean), basis: "bisect" };
+  }
+  const up = yield* bracketUp(anchor, clean);
+  if (up.hi === null) return { rate: up.lo, basis: "capped" };
+  return { rate: yield* bisect(up.lo, up.hi, clean), basis: "bracket" };
+}
+
+/** The most extra accounts `accountsNeeded` tries; past it the answer is this many, or more. */
+export const ACCOUNTS_NEEDED_MAX = 20;
+
+/** `accountsNeeded`'s answer: `add` accounts close every gap of the `at` window at the `pace` rate. */
+export interface AccountsNeeded {
+  add: number;
+  at: "week" | "5h";
+  pace: "short" | "long";
+}
+
+/** The read view whose governing β is the median of the pool's: the pool's typical account. */
+function typicalView(ctx: GapContext): AccountView | null {
+  const read = ctx.views.filter((v) => isRead(v) && v.governing !== null);
+  if (read.length === 0) return null;
+  const betaOf = (v: AccountView) => (v.governing ? (v.beta[v.governing]?.value ?? 0) : 0);
+  const sorted = [...read].sort((a, b) => betaOf(a) - betaOf(b));
+  return sorted[Math.floor((sorted.length - 1) / 2)] ?? null;
+}
+
+/** `template` as a fresh account: every window full and starting now, no external use. */
+function phantomOf(template: AccountView, i: number, now: Ms, order: number): AccountView {
+  const windows = template.windows.map((w) => ({
+    ...w,
+    remaining: 1,
+    resetAt: w.lengthMinutes !== null ? now + w.lengthMinutes * 60_000 : w.resetAt,
+    provenance: "observed" as const,
+    rejected: false,
+  }));
+  return {
+    ...template,
+    account: `phantom-${i}`,
+    order,
+    windows,
+    deliverable: 1,
+    externalPerHour: { ...template.externalPerHour, value: 0 },
+    observedAt: now,
+    eligible: true,
+  };
+}
+
+/**
+ * The forecast at this week's pace, as ONE deterministic simulation (the alert
+ * model's `gapsOn`, the run the safe-pace scan reads as `ev.long`): the gaps at
+ * the long rate, the gaps at SLOWER_FACTOR × it, and how many more accounts
+ * like the pool's typical one (the read account with the median governing β;
+ * in account-fraction, one account-window each, every window full and starting
+ * now) close every gap. The relay strip's gap, its slower row and the
+ * "needs N more accounts" line all read this, so a gap is drawn exactly when
+ * accounts are needed.
+ *
+ * Gaps count from REMEDY_MIN_GAP_MS (1 h); week gaps first, then 5-hour ones.
+ * `add` 0: the pool keeps up; ACCOUNTS_NEEDED_MAX: that many or more. The long
+ * rate is this week's pace: in account-fraction, each account's used share
+ * over the time since its window started; the 2-hour short rate would size the
+ * pool for a burst. null with no evidence or no read account.
+ */
+export interface PaceForecast {
+  gaps: Gap[];
+  slowerGaps: Gap[];
+  slowerFactor: number;
+  accountsNeeded: AccountsNeeded;
+}
+
+export function paceForecast(
+  s: AllowanceState,
+  now: Ms,
+  cal: Calendar,
+  cfg: AllowanceConfig
+): PaceForecast | null {
+  if (evidenceOf(s, now) === "none") return null;
+  const ctx = gapContext(s, now, cal, cfg);
+  const template = typicalView(ctx);
+  if (template === null) return null;
+  const rates = simRates(s, now, cal, cfg, ctx.unit);
+  const rho = Number.isFinite(rates.long) && rates.long > 0 ? rates.long : 0;
+  const demand = ctx.factors.map((f) => rho * f);
+  const lastOrder = ctx.views.reduce((m, v) => Math.max(m, v.order), -1);
+  const gapsWith = (n: number, d: readonly number[] = demand): Gap[] => {
+    const extra = Array.from({ length: n }, (_, i) =>
+      phantomOf(template, i, now, lastOrder + 1 + i)
+    );
+    return gapsOn(ctx, d, cfg, [...ctx.views, ...extra]);
+  };
+  const real = (gs: readonly Gap[]) => gs.filter((g) => g.lengthMs >= REMEDY_MIN_GAP_MS);
+  const longGap = (gs: readonly Gap[], kind: Gap["kind"]) => real(gs).some((g) => g.kind === kind);
+  const gaps = real(gapsWith(0));
+  const slowerGaps = real(
+    gapsWith(
+      0,
+      demand.map((d) => d * SLOWER_FACTOR)
+    )
+  );
+  const kind: Gap["kind"] | null = longGap(gaps, "7d") ? "7d" : longGap(gaps, "5h") ? "5h" : null;
+  const at = kind === "5h" ? "5h" : "week";
+  let add = 0;
+  if (kind !== null) {
+    add = ACCOUNTS_NEEDED_MAX;
+    for (let n = 1; n <= ACCOUNTS_NEEDED_MAX; n++) {
+      if (!longGap(gapsWith(n), kind)) {
+        add = n;
+        break;
+      }
+    }
+  }
+  return {
+    gaps,
+    slowerGaps,
+    slowerFactor: SLOWER_FACTOR,
+    accountsNeeded: { add, at, pace: "long" },
+  };
+}
+
+/** `paceForecast`'s accountsNeeded, or null. */
+export function accountsNeeded(
+  s: AllowanceState,
+  now: Ms,
+  cal: Calendar,
+  cfg: AllowanceConfig
+): AccountsNeeded | null {
+  return paceForecast(s, now, cal, cfg)?.accountsNeeded ?? null;
+}
+
+/** Double a clean `anchor` up to PACE_MAX_MULT ×: the last clean rate, and the first gapping one or null. */
+function* bracketUp(
+  anchor: number,
+  clean: (rho: number) => boolean
+): Generator<void, { lo: number; hi: number | null }> {
+  let lo = anchor;
+  for (let mult = 2; mult <= PACE_MAX_MULT; mult *= 2) {
+    const ok = clean(mult * anchor);
+    yield;
+    if (!ok) return { lo, hi: mult * anchor };
+    lo = mult * anchor;
+  }
+  return { lo, hi: null };
+}
+
+/** PACE_BISECT_STEPS halvings of [lo clean, hi gapping]; the highest clean rate tested. */
+function* bisect(lo: number, hi: number, clean: (rho: number) => boolean): Generator<void, number> {
+  let low = lo;
+  let high = hi;
+  for (let i = 0; i < PACE_BISECT_STEPS; i++) {
+    const mid = (low + high) / 2;
+    const ok = clean(mid);
+    yield;
+    if (ok) low = mid;
+    else high = mid;
+  }
+  return low;
+}
+
+/**
+ * The safe pace in cu/h, the report's `burn.unit`: `φ × burnLong` (φ =
+ * rate / ρ_L of the scan) when both are known, which also converts W/h in
+ * account-fraction; else the rate itself in `cu`, where the simulation's unit
+ * is the ledger's. null in account-fraction without a ledger rate: W/h has no
+ * cu/h equivalent then.
+ */
+export function paceInCuPerHour(
+  pace: PaceResult,
+  burnLong: number,
+  windowTokens: number | null = null
+): number | null {
+  // In account fractions the scan's rate is in governing windows per hour: with
+  // a learned window size it converts directly. φ × burnLong would carry over
+  // a token rate that misses whatever use was not attributed.
+  if (pace.unit === "account-fraction" && windowTokens !== null && windowTokens > 0) {
+    return Math.max(0, pace.rate * windowTokens);
+  }
+  if (pace.phi !== null && Number.isFinite(burnLong) && burnLong > 0) {
+    return Math.max(0, pace.phi * burnLong);
+  }
+  if (pace.unit === "cu") return Math.max(0, pace.rate);
+  return null;
+}
+
+/**
  * The level-free part of §1.9's remedy, computed once per evaluation: the
  * zero-demand run (external use), the cut grid, then the pause grid. Yields
  * after every simulation.
@@ -560,17 +834,7 @@ function* remedyScan(
     .filter((g) => g.kind === "7d" && g.lengthMs >= REMEDY_MIN_GAP_MS)
     .map((g) => g.start);
   yield;
-  let cut: number | null = null;
-  for (const phi of CUT_GRID) {
-    const gs = gapsOn(
-      ctx,
-      ctx.factors.map((f) => phi * rateLong * f),
-      cfg
-    );
-    yield;
-    if (hasGap(gs)) break;
-    cut = phi;
-  }
+  const cut = yield* cutScan(ctx, rateLong, cfg);
   let pauseMs: Ms | null = null;
   const h0 = hourStart(ctx.now);
   for (const p of pauseGrid(ctx.horizonMs)) {
@@ -694,6 +958,38 @@ export interface AlertsOptions {
   payload?: boolean;
   /** The previous evaluation's payload; used when its key still holds. */
   reuse?: AlertPayload | null;
+  /**
+   * `true`: compute the safe pace when no alert is active (`paceScan`). Only the
+   * report asks: no announce step reads it. Ignored under `payload: false`.
+   */
+  pace?: boolean;
+  /** The previous evaluation's safe pace; used when its key still holds. */
+  paceReuse?: PaceResult | null;
+}
+
+/** The safe pace for `opts`, reused while the evaluation's `inputsKey` holds. */
+function* paceFor(
+  ctx: GapContext,
+  ev: GapEval,
+  rates: BurnRates,
+  inputsKey: string,
+  cfg: AllowanceConfig,
+  opts: AlertsOptions
+): Generator<void, PaceResult | null> {
+  if (!opts.pace || opts.payload === false) return null;
+  const key = fnvHex([inputsKey, "pace"].join("|"));
+  if (opts.paceReuse?.key === key) return opts.paceReuse;
+  const found = yield* paceScan(ctx, ev, rates, cfg);
+  if (found === null) return null;
+  const simLong = rates.long;
+  return {
+    key,
+    rate: found.rate,
+    simLong,
+    phi: Number.isFinite(simLong) && simLong > 0 ? found.rate / simLong : null,
+    unit: ctx.unit,
+    basis: found.basis,
+  };
 }
 
 /** `alerts` plus the payload it computed or reused (absent when nothing is raised). */
@@ -724,6 +1020,7 @@ export function* alertsSliced(
       transitions: [],
       blockedNow: false,
       status: "insufficient-evidence",
+      pace: null,
     };
   }
   const ctx = gapContext(s, now, cal, cfg);
@@ -731,14 +1028,17 @@ export function* alertsSliced(
   const read = ctx.views.filter(isRead);
   const blockedNow = read.length > 0 && !read.some(usable);
 
+  const digest = demandDigest(s, now);
   const inputsKey = fnvHex(
     [
       viewsDigest(ctx.views),
-      rateBin(rates.long),
-      rateBin(rates.short),
+      // The demand, not the rate: the rate drifts as time passes on an unchanged ledger.
+      rateBin(digest.long),
+      rateBin(digest.short),
       fc?.key ?? "",
       Math.floor(now / HOUR_MS),
       cfg.strategy,
+      thresholdsDigest(cfg.thresholds),
     ].join("|")
   );
   let ev: GapEval;
@@ -776,7 +1076,8 @@ export function* alertsSliced(
   const raised = (["critical", "warn"] as const).filter((l) => memory[l].raised);
   // The simulator steps transitions every 5 minutes and reads no payload (§4 run.ts).
   if (raised.length === 0 || opts.payload === false) {
-    return { memory, active, transitions, blockedNow, status: "ok" };
+    const pace = yield* paceFor(ctx, ev, rates, inputsKey, cfg, opts);
+    return { memory, active, transitions, blockedNow, status: "ok", pace };
   }
   const seed = seedOf(s, now, cfg);
   const key = fnvHex([inputsKey, seed, raised.join(","), alertPaths(cfg)].join("|"));
@@ -819,7 +1120,9 @@ export function* alertsSliced(
       remedy: r,
     });
   }
-  return { memory, active, transitions, blockedNow, status: "ok", payload };
+  // A raised level whose gap no longer shows at ρ_L leaves `active` empty: no remedy to agree with.
+  const pace = active.length === 0 ? yield* paceFor(ctx, ev, rates, inputsKey, cfg, opts) : null;
+  return { memory, active, transitions, blockedNow, status: "ok", payload, pace };
 }
 
 export function alerts(
