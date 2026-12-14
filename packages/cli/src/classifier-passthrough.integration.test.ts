@@ -219,13 +219,27 @@ describe("classifier passthrough (HTTP)", () => {
       classifier: { enabled: true, model },
     });
     proxy = started;
-    return (body: unknown = CLASSIFIER_BODY) =>
+    // The catalog tests below need a request that names no native Claude model;
+    // one that does is kept as sent (see the test after this helper).
+    return (body: unknown = { ...CLASSIFIER_BODY, model: "sonnet" }) =>
       realFetch(`${started.url}/v1/messages`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: "Bearer test-oauth-token" },
         body: JSON.stringify(body),
       });
   }
+
+  test("no named model: the native Claude model Claude Code asked for is kept", async () => {
+    // Claude Code shapes the request for its own model (`thinking: disabled`,
+    // which claude-sonnet-5-5 rejects), so a newer catalog Sonnet must not replace it.
+    const calls = stubFetch();
+    _setCatalogEntriesForTest([sonnet("claude-sonnet-5-5", "2026-09-28")]);
+    const post = await startProxy();
+
+    expect((await post(CLASSIFIER_BODY)).status).toBe(200);
+    expect(calls.map((call) => call.body.model)).toEqual([CLASSIFIER_BODY.model]);
+    expect(calls[0].body.thinking).toEqual({ type: "disabled" });
+  });
 
   test("no named model: sends the newest Sonnet, never an opt-in id", async () => {
     const calls = stubFetch();

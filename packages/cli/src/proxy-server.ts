@@ -7,6 +7,7 @@ import { credentials } from "./auth/credentials/authority.js";
 import {
   type ClassifierConfig,
   NO_CLASSIFIER_MODEL_MESSAGE,
+  isNativeClaudeModelId,
   rewriteClassifierForNative,
 } from "./classifier-passthrough.js";
 import { type CodeModeSetting, parseCodeModeSetting } from "./code-mode/policy.js";
@@ -1612,8 +1613,17 @@ export async function createProxyServer(
       if (!monitorMode && options.classifier?.enabled) {
         if (isAutoModeClassifierRequest(body)) {
           classifierHits++;
+          // No model named: keep the native Claude model Claude Code asked for. It
+          // shapes the request for that model (`thinking: disabled`, which
+          // claude-sonnet-5-5 rejects with a 400), so a newer catalog Sonnet costs a
+          // failed call and a retry on every check. The catalog's newest Sonnet is
+          // only used when the request names no native Claude model.
+          const requested = typeof body.model === "string" ? body.model : undefined;
           const classifierModel =
-            options.classifier.model ?? implicitAnthropicTierEntry("sonnet")?.modelId;
+            options.classifier.model ??
+            (isNativeClaudeModelId(requested)
+              ? requested
+              : implicitAnthropicTierEntry("sonnet")?.modelId);
           if (!classifierModel) {
             // Refused, never forwarded or routed on: the body still names the main
             // loop's model, and the classifier must run on a real Claude model.

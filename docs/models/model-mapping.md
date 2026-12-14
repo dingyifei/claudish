@@ -141,7 +141,9 @@ Left unset, claudish picks the model in this order:
 1. `--classifier-model`
 2. `CLAUDISH_CLASSIFIER_MODEL`
 3. your own `--model-sonnet` mapping, when it names a real `claude-sonnet-*` model
-4. the newest Sonnet in the cloud models catalog, read for each classifier request
+4. the native Claude model Claude Code named in the classifier request itself, since it
+   shapes the request for that model
+5. the newest Sonnet in the cloud models catalog, read for each classifier request
 
 If you name no model and the catalog is not loaded (or lists no Sonnet), the classifier
 request is answered with a 400 `invalid_request_error` that names `--classifier-model` and
